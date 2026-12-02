@@ -210,12 +210,8 @@ impl<'a> App<'a> {
         }
     }
 
-    fn can_consume(&self) -> bool {
-        self.view == View::Words && self.focus == InputFocus::Rack
-    }
-
     fn consume_selected(&mut self) {
-        if !self.can_consume() || !self.selection_confirmed {
+        if self.view != View::Words || !self.selection_confirmed {
             return;
         }
         let Some(entry) = self.selected_word() else {
@@ -465,7 +461,7 @@ fn run(terminal: &mut DefaultTerminal, mut app: App<'_>) -> Result<()> {
                     KeyCode::F(4) => app.toggle_focus(),
                     KeyCode::F(5) => app.open_mods(),
                     KeyCode::Char('u' | 'U') if ctrl => app.set_input(""),
-                    KeyCode::Char(' ') if !ctrl && !alt && app.can_consume() => {
+                    KeyCode::Char(' ') if !ctrl && !alt => {
                         if key.kind == KeyEventKind::Press {
                             app.consume_selected();
                         }
@@ -539,10 +535,10 @@ fn draw(frame: &mut Frame, app: &mut App<'_>) {
     };
     let mut area = frame.area();
     area.width = area.width.min(table_width + 1 + DETAIL_MAX);
-    let [input, controls, content, footer] = Layout::vertical([
-        Constraint::Length(3),
+    let [controls, content, footer, input] = Layout::vertical([
         Constraint::Length(3),
         Constraint::Min(0),
+        Constraint::Length(3),
         Constraint::Length(3),
     ])
     .areas(area);
@@ -696,13 +692,10 @@ fn draw(frame: &mut Frame, app: &mut App<'_>) {
         ))
     };
     let guide = match app.view {
-        View::Words if app.can_consume() && app.selection_confirmed => {
+        View::Words if app.selection_confirmed => {
             "Space Consume · Tab Types · ↑/↓ Select · PgUp/PgDn Page"
         }
-        View::Words if app.can_consume() => {
-            "↑/↓ Select, then Space to consume · Tab Types · PgUp/PgDn Page"
-        }
-        View::Words => "Tab Types · ↑/↓ Select · PgUp/PgDn Page · F4 Back to rack",
+        View::Words => "↑/↓ Select, then Space to consume · Tab Types · PgUp/PgDn Page",
         View::Splits => "↑/↓ Select · PgUp/PgDn Page · F3 Sort by word count",
     };
     frame.render_widget(
@@ -1129,18 +1122,22 @@ mod tests {
     use ratatui::{Terminal, backend::TestBackend};
 
     #[test]
-    fn consumption_uses_the_selection_and_respects_the_view_and_focus() {
+    fn consumption_works_with_initials_focused_but_not_in_split_view() {
         let catalog = crate::catalog::tests::fixture();
         let mut app = App::new(&catalog);
         app.set_input("TIENTNIT");
         app.consume_selected(); // Auto-preview is not an explicit selection.
         assert_eq!(app.rack.letters(), "TIENTNIT");
         app.toggle_view();
+        app.select_result(0);
+        assert!(app.selection_confirmed);
         app.consume_selected();
         assert_eq!(app.rack.letters(), "TIENTNIT");
         app.toggle_view();
         app.toggle_focus();
         app.set_input("T");
+        app.consume_selected(); // An initials filter still does not confirm a result.
+        assert_eq!(app.rack.letters(), "TIENTNIT");
         let tint = app
             .visible_words()
             .position(|entry| entry.word() == "tint")
@@ -1148,10 +1145,8 @@ mod tests {
         assert_ne!(tint, 0);
         app.move_selection(tint as isize);
         app.consume_selected();
-        assert_eq!(app.rack.letters(), "TIENTNIT");
-        app.toggle_focus();
-        app.consume_selected();
         assert_eq!(app.rack.letters(), "ENIT");
+        assert!(app.focus == InputFocus::Initials);
         assert_eq!(app.initials.letters(), "T");
         assert!(app.visible_words().map(Entry::word).eq(["tin", "tie"]));
         assert_eq!(app.selected_word().map(Entry::word), Some("tin"));
@@ -1187,7 +1182,11 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
             terminal.draw(|frame| draw(frame, &mut app)).unwrap();
 
+            let rack = button(&app, |c| matches!(c, Click::Focus(InputFocus::Rack)));
             let initials = button(&app, |c| matches!(c, Click::Focus(InputFocus::Initials)));
+            let bottom = terminal.backend().buffer().area.bottom();
+            assert_eq!(rack.bottom(), bottom);
+            assert_eq!(initials.bottom(), bottom);
             click_area(&mut app, initials);
             app.set_input("T");
             assert_eq!(app.initials.letters(), "T");
@@ -1308,7 +1307,7 @@ mod tests {
         let mut net_labels = 0;
         let mut harvester_icons = 0;
         let mut selected_marker = false;
-        for y in 6..buffer.area.height {
+        for y in app.hits.rows.y..app.hits.details.bottom() {
             for x in 0..buffer.area.width {
                 let cell = &buffer[(x, y)];
                 if cell.symbol() == "▸" {
