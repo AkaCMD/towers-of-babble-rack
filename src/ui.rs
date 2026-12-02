@@ -103,6 +103,7 @@ struct App<'a> {
     mods_panel: Option<ModsPanel>,
     hits: HitAreas,
     splits: Splits<'a>,
+    short_words_first: bool,
     split_order: SplitOrder,
     group: usize,
     table: TableState,
@@ -126,6 +127,7 @@ impl<'a> App<'a> {
             mods_panel: None,
             hits: HitAreas::default(),
             splits: Splits::default(),
+            short_words_first: false,
             split_order: SplitOrder::default(),
             group: 0,
             table: TableState::default(),
@@ -190,6 +192,20 @@ impl<'a> App<'a> {
     fn search_rack(&mut self) {
         self.matches = self.catalog.search(&self.rack);
         self.matches.retain(|entry| self.level_mods.matches(entry));
+        if self.short_words_first {
+            self.sort_word_matches();
+        }
+    }
+
+    fn sort_word_matches(&mut self) {
+        self.matches.sort_by(|a, b| {
+            let length = a.word().len().cmp(&b.word().len());
+            a.kind().cmp(&b.kind()).then(if self.short_words_first {
+                length
+            } else {
+                length.reverse()
+            })
+        });
     }
 
     fn open_mods(&mut self) {
@@ -245,13 +261,29 @@ impl<'a> App<'a> {
         }
     }
 
-    fn toggle_split_order(&mut self) {
-        if self.view == View::Splits {
-            self.split_order = match self.split_order {
-                SplitOrder::FewestFirst => SplitOrder::MostFirst,
-                SplitOrder::MostFirst => SplitOrder::FewestFirst,
-            };
-            self.refresh();
+    fn toggle_sort(&mut self) {
+        match self.view {
+            View::Words => {
+                self.short_words_first = !self.short_words_first;
+                self.sort_word_matches();
+                self.reset_selection();
+            }
+            View::Splits => {
+                self.split_order = match self.split_order {
+                    SplitOrder::FewestFirst => SplitOrder::MostFirst,
+                    SplitOrder::MostFirst => SplitOrder::FewestFirst,
+                };
+                self.refresh();
+            }
+        }
+    }
+
+    fn sort_label(&self) -> &'static str {
+        match self.view {
+            View::Words if self.short_words_first => "Shortest",
+            View::Words => "Longest",
+            View::Splits if self.split_order == SplitOrder::MostFirst => "Most",
+            View::Splits => "Fewest",
         }
     }
 
@@ -350,7 +382,7 @@ impl<'a> App<'a> {
             Click::Focus(focus) => self.focus_input(focus),
             Click::View(view) => self.set_view(view),
             Click::Group(group) => self.set_group(group),
-            Click::Sort => self.toggle_split_order(),
+            Click::Sort => self.toggle_sort(),
             Click::OpenMods => self.open_mods(),
             Click::CloseMods => self.apply_mods(),
             Click::ClearMods => {
@@ -457,7 +489,7 @@ fn run(terminal: &mut DefaultTerminal, mut app: App<'_>) -> Result<()> {
                 match key.code {
                     KeyCode::Esc => break,
                     KeyCode::F(2) => app.toggle_view(),
-                    KeyCode::F(3) => app.toggle_split_order(),
+                    KeyCode::F(3) => app.toggle_sort(),
                     KeyCode::F(4) => app.toggle_focus(),
                     KeyCode::F(5) => app.open_mods(),
                     KeyCode::Char('u' | 'U') if ctrl => app.set_input(""),
@@ -612,6 +644,13 @@ fn draw(frame: &mut Frame, app: &mut App<'_>) {
             Some(Click::View(View::Splits)),
         ),
         (
+            Span::styled(
+                format!(" [F3 {}] ", app.sort_label()),
+                Style::new().add_modifier(Modifier::BOLD),
+            ),
+            Some(Click::Sort),
+        ),
+        (
             active(
                 format!(" Level Mods ({}), F5 ", app.level_mods.count()),
                 app.level_mods.count() != 0,
@@ -648,12 +687,6 @@ fn draw(frame: &mut Frame, app: &mut App<'_>) {
         left.height.saturating_sub(3),
     );
     app.hits.details = right;
-    if app.view == View::Splits {
-        app.hits.button(
-            Rect::new(left.x, left.y, left.width, left.height.min(1)),
-            Click::Sort,
-        );
-    }
     app.page_size = usize::from(app.hits.rows.height).max(1);
     frame.render_stateful_widget(table, left, &mut app.table);
     app.detail_max = lines
@@ -696,7 +729,7 @@ fn draw(frame: &mut Frame, app: &mut App<'_>) {
             "Space Consume · Tab Types · ↑/↓ Select · PgUp/PgDn Page"
         }
         View::Words => "↑/↓ Select, then Space to consume · Tab Types · PgUp/PgDn Page",
-        View::Splits => "↑/↓ Select · PgUp/PgDn Page · F3 Sort by word count",
+        View::Splits => "↑/↓ Select · PgUp/PgDn Page",
     };
     frame.render_widget(
         Paragraph::new(vec![
@@ -1171,6 +1204,62 @@ mod tests {
             .find(|(_, action)| matches(*action))
             .unwrap()
             .0
+    }
+
+    #[test]
+    fn word_sort_preserves_type_groups_and_applies_to_new_rack_input() {
+        let catalog = crate::catalog::tests::fixture();
+        let mut app = App::new(&catalog);
+        app.set_input("INTONIITYE");
+        assert!(
+            app.visible_words()
+                .map(Entry::word)
+                .eq(["tent", "tint", "tin", "it", "net", "tie", "tini",])
+        );
+        app.select_result(1);
+        app.toggle_sort();
+        assert!(!app.selection_confirmed);
+        assert!(
+            app.visible_words()
+                .map(Entry::word)
+                .eq(["it", "tin", "tent", "tint", "net", "tie", "tini",])
+        );
+        app.set_input("INTIT");
+        assert!(
+            app.visible_words()
+                .map(Entry::word)
+                .eq(["it", "tin", "tint", "tini"])
+        );
+    }
+
+    #[test]
+    fn one_mouse_button_sorts_both_views_independently() {
+        let catalog = crate::catalog::tests::words_fixture(&["abcd", "ef", "ab", "cd"]);
+        let mut app = App::new(&catalog);
+        let mut terminal = Terminal::new(TestBackend::new(68, 30)).unwrap();
+        app.set_input("ABCDEF");
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let words_button = button(&app, |c| matches!(c, Click::Sort));
+        click_area(&mut app, words_button);
+        assert_eq!(app.sort_label(), "Shortest");
+        assert_eq!(app.selected_word().map(|entry| entry.word().len()), Some(2));
+        app.toggle_view();
+        assert!(app.splits.groups.iter().map(Vec::len).eq([2, 3]));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let splits_button = button(&app, |c| matches!(c, Click::Sort));
+        assert_eq!(
+            (words_button.x, words_button.y),
+            (splits_button.x, splits_button.y)
+        );
+        click_area(&mut app, splits_button);
+        assert_eq!(app.sort_label(), "Most");
+        assert!(app.splits.groups.iter().map(Vec::len).eq([3, 2]));
+        app.toggle_view();
+        assert_eq!(app.sort_label(), "Shortest");
+        app.toggle_sort();
+        assert_eq!(app.selected_word().map(Entry::word), Some("abcd"));
+        app.toggle_view();
+        assert_eq!(app.sort_label(), "Most");
     }
 
     #[test]
