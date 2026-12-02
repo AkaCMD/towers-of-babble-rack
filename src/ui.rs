@@ -297,51 +297,17 @@ fn draw(frame: &mut Frame, app: &mut App<'_>) {
         controls,
     );
 
-    let selected = app.table.selected();
-    let (table, detail_title, details) = match app.view {
-        View::Words => {
-            let detail = selected
-                .and_then(|i| app.visible_words().nth(i))
-                .map_or_else(
-                    || vec![("使用 ↑/↓ 选词查看游戏数据。".into(), Style::default())],
-                    |entry| {
-                        entry
-                            .details()
-                            .split('\n')
-                            .enumerate()
-                            .map(|(i, line)| {
-                                (
-                                    line.to_owned(),
-                                    if i == 0 {
-                                        kind_style(entry.kind())
-                                    } else {
-                                        Style::default()
-                                    },
-                                )
-                            })
-                            .collect()
-                    },
-                );
-            (
-                word_table(app, primary_width),
-                " 游戏数据 · 基础值 ",
-                detail,
-            )
-        }
-        View::Splits => (split_table(app), " 拆分详情 ", split_details(app)),
+    let width = usize::from(right.width.saturating_sub(2)).max(1);
+    let (table, detail_title, lines) = match app.view {
+        View::Words => (
+            word_table(app, primary_width),
+            " 单词详情 ",
+            word_details(app, width),
+        ),
+        View::Splits => (split_table(app), " 拆分详情 ", split_details(app, width)),
     };
-    let mut lines = split_overview(app);
     app.page_size = usize::from(left.height.saturating_sub(3)).max(1);
     frame.render_stateful_widget(table, left, &mut app.table);
-
-    let width = usize::from(right.width.saturating_sub(2)).max(1);
-    for (text, style) in details {
-        lines.extend(
-            textwrap::wrap(&text, width)
-                .into_iter()
-                .map(|line| Line::styled(line.into_owned(), style)),
-        );
-    }
     app.detail_max = lines
         .len()
         .saturating_sub(usize::from(right.height.saturating_sub(2)));
@@ -494,48 +460,106 @@ fn split_table(app: &App<'_>) -> Table<'static> {
     )
 }
 
-fn split_overview(app: &App<'_>) -> Vec<Line<'static>> {
-    let Some(group) = app.table.selected().and_then(|i| app.splits.groups.get(i)) else {
-        return Vec::new();
+fn word_details(app: &App<'_>, width: usize) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let Some(entry) = app
+        .table
+        .selected()
+        .and_then(|i| app.visible_words().nth(i))
+    else {
+        append_wrapped(&mut lines, "使用 ↑/↓ 选词查看游戏数据。", width);
+        return lines;
     };
-    let mut composition = type_tags(group);
-    composition.spans.insert(0, Span::raw("类型  "));
-    vec![
-        Line::styled(
-            format!(
-                "{} 张牌 · {} 个词 · 剩余 0",
-                app.rack.letters().len(),
-                group.len()
-            ),
-            Style::new().add_modifier(Modifier::BOLD),
-        ),
-        composition,
-        Line::default(),
-    ]
+    append_heading(&mut lines, word_heading(entry), width);
+    append_wrapped(&mut lines, &entry.definition_line(), width);
+
+    let effects = entry.effect_lines();
+    if !effects.is_empty() {
+        let title = match entry.kind() {
+            Kind::Tower => "特殊效果",
+            Kind::Harvester => "采集与效果",
+            Kind::ModifierAction | Kind::ModifierQuality => "模组效果",
+        };
+        append_heading(&mut lines, Span::raw(title), width);
+        for effect in effects {
+            append_wrapped(&mut lines, &effect, width);
+        }
+    }
+    append_heading(&mut lines, Span::raw("基础属性"), width);
+    for stat in entry.base_lines() {
+        append_wrapped(&mut lines, &stat, width);
+    }
+    lines
 }
 
-fn split_details(app: &App<'_>) -> Vec<(String, Style)> {
+fn split_details(app: &App<'_>, width: usize) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
     let Some(group) = app.table.selected().and_then(|i| app.splits.groups.get(i)) else {
-        return vec![(
-            "每组至少两个不同的游戏词，每张牌只用一次。".into(),
-            Style::default(),
-        )];
+        append_wrapped(
+            &mut lines,
+            "每组至少两个不同的游戏词，每张牌只用一次。",
+            width,
+        );
+        return lines;
     };
-    let mut details = Vec::new();
+    append_heading(&mut lines, Span::raw("组合总览"), width);
+    append_wrapped(
+        &mut lines,
+        &format!(
+            "{} 张牌 · {} 个词 · 剩余 0",
+            app.rack.letters().len(),
+            group.len()
+        ),
+        width,
+    );
+    let mut composition = type_tags(group);
+    composition.spans.insert(0, Span::raw("类型  "));
+    lines.push(composition);
+
     for entry in group {
-        details.push((
-            format!(
-                "{} · {}",
-                entry.word().to_ascii_uppercase(),
-                entry.kind().label()
-            ),
-            kind_style(entry.kind()),
-        ));
-        details.push((format!("效果  {}", entry.summary()), Style::default()));
-        details.push((entry.definition_line(), Style::default()));
-        details.push((String::new(), Style::default()));
+        append_heading(&mut lines, word_heading(entry), width);
+        let effect = entry.summary();
+        if !effect.is_empty() {
+            append_wrapped(&mut lines, &format!("效果  {effect}"), width);
+        }
+        append_wrapped(&mut lines, &entry.definition_line(), width);
     }
-    details
+    lines
+}
+
+fn word_heading(entry: &Entry) -> Span<'static> {
+    Span::styled(
+        format!(
+            "{} · {}",
+            entry.word().to_ascii_uppercase(),
+            entry.kind().label()
+        ),
+        kind_style(entry.kind()),
+    )
+}
+
+fn append_heading(lines: &mut Vec<Line<'static>>, title: Span<'static>, width: usize) {
+    if !lines.is_empty() {
+        lines.push(Line::default());
+    }
+    let rule_width = width.saturating_sub(title.width() + 1);
+    let mut heading = Line::from(title);
+    if rule_width != 0 {
+        heading.spans.push(Span::raw(" "));
+        heading.spans.push(Span::styled(
+            "─".repeat(rule_width),
+            Style::new().fg(Color::DarkGray),
+        ));
+    }
+    lines.push(heading);
+}
+
+fn append_wrapped(lines: &mut Vec<Line<'static>>, text: &str, width: usize) {
+    lines.extend(
+        textwrap::wrap(text, width)
+            .into_iter()
+            .map(|line| Line::raw(line.into_owned())),
+    );
 }
 
 fn type_tags(group: &[&Entry]) -> Line<'static> {

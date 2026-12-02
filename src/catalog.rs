@@ -177,20 +177,19 @@ impl Entry {
         }
     }
 
-    pub fn details(&self) -> String {
+    pub fn effect_lines(&self) -> Vec<String> {
         let u = &self.unit;
-        let mut lines = vec![
-            format!("{} · {}", u.word.to_ascii_uppercase(), u.kind.label()),
-            self.definition_line(),
-            String::new(),
-            format!("游戏基础字母分 {} · 预算 {}", u.scrabble, u.budget),
-        ];
+        let mut lines = Vec::new();
         for s in &u.specials {
-            lines.push(String::new());
+            if !lines.is_empty() {
+                lines.push(String::new());
+            }
             lines.extend(effects::details(&s.name, &s.value.to_string()));
         }
         for d in &u.deltas {
-            lines.push(String::new());
+            if !lines.is_empty() {
+                lines.push(String::new());
+            }
             let op = match d.op.as_str() {
                 "add" => "add / 加算",
                 "grant" => "grant / 赋予",
@@ -200,7 +199,9 @@ impl Entry {
             lines.extend(effects::details(&d.stat, &format!("{} ({op})", d.value)));
         }
         if !u.harvest_resources.is_empty() {
-            lines.push(String::new());
+            if !lines.is_empty() {
+                lines.push(String::new());
+            }
             lines.push(format!(
                 "Harvest Resources / 采集资源：{}",
                 resource_text(u)
@@ -208,6 +209,12 @@ impl Entry {
             lines.push("Extracts these resources from nearby eligible nodes.".into());
             lines.push("从附近匹配类型的资源点采集这些资源。".into());
         }
+        lines
+    }
+
+    pub fn base_lines(&self) -> Vec<String> {
+        let u = &self.unit;
+        let mut lines = vec![format!("游戏基础字母分 {} · 预算 {}", u.scrabble, u.budget)];
         let stats: Vec<_> = [
             ("Damage", "伤害", u.damage),
             ("Range", "射程", u.range),
@@ -222,7 +229,6 @@ impl Entry {
         .filter_map(|(en, zh, value)| value.map(|value| format!("{en} {value} ({zh})")))
         .collect();
         if !stats.is_empty() {
-            lines.push(String::new());
             lines.push(stats.join(" · "));
         }
         if let Some(target) = &u.targeting {
@@ -233,7 +239,7 @@ impl Entry {
             };
             lines.push(format!("Targeting / 目标选择：{target}"));
         }
-        lines.join("\n")
+        lines
     }
 }
 
@@ -384,8 +390,8 @@ pub(crate) mod tests {
                 .iter()
                 .any(|entry| entry.word() == "tint")
         );
-        assert!(hits[2].details().contains("A metal."));
-        assert!(hits[0].details().contains("未提供"));
+        assert!(hits[2].definition_line().contains("A metal."));
+        assert!(hits[0].definition_line().contains("未提供"));
     }
 
     #[test]
