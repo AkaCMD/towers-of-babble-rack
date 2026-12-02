@@ -4,6 +4,16 @@
 
 一个用 Rust 和 Ratatui 编写的《Towers of Babble》终端工具。输入牌面即可查游戏词、看效果，或将整副牌拆成多个词。程序界面使用英文。
 
+## 界面预览
+
+### 单词速查
+
+![左侧显示候选单词，右侧显示 AXE 的释义和效果](docs/images/word-search.png)
+
+### 全牌拆分
+
+![全牌拆分列表选中 OXY + EE + JA，右侧显示各词详情](docs/images/full-rack-splits.png)
+
 ## 运行
 
 在 Windows 上用 Rust 构建，并指定本机游戏的 `StreamingAssets` 目录：

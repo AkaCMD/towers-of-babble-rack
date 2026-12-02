@@ -4,6 +4,16 @@
 
 A Rust/Ratatui terminal tool for **Towers of Babble**. Enter the letters on your rack to find game words, check their effects, or split the whole rack into several words.
 
+## Interface preview
+
+### Word search
+
+![Word search with matching words on the left and details for AXE on the right](docs/images/word-search.png)
+
+### Full-rack splits
+
+![Full-rack split results with OXY + EE + JA selected and word details on the right](docs/images/full-rack-splits.png)
+
 ## Run
 
 Build with Rust on Windows, then point the tool at your game's `StreamingAssets` folder:
