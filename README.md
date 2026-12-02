@@ -1,35 +1,41 @@
-# Towers of Babble 字母速查
+# Towers of Babble Rack Assistant
 
-独立的 Rust / Ratatui 终端工具。输入牌面字母，可以速查单词和效果，也可以查将整副牌拆成多个游戏词的组合。
+[Simplified Chinese](README.zh-CN.md)
 
-## 运行
+A Rust/Ratatui terminal tool for **Towers of Babble**. Enter the letters on your rack to find game words, check their effects, or split the whole rack into several words.
 
-在本机 Windows Terminal / PowerShell 中输入 `tobr`。也可以直接运行 `D:\git-repos\towers-of-babble-rack\target\release\towers-of-babble-rack.exe`。
+## Run
 
-从源码构建：`cargo build --release --locked`。如果游戏不在默认位置，传入实际的 `StreamingAssets`：
-
-```powershell
-tobr --data-dir 'X:\SteamLibrary\steamapps\common\Towers of Babble\TowersOfBabble_Data\StreamingAssets'
-```
-
-也可以输出一次性查询结果：
+Build with Rust on Windows, then point the tool at your game's `StreamingAssets` folder:
 
 ```powershell
-tobr --query 'I N T O N I I T Y E'
-tobr --split 'I N T O N I I T Y E'
+cargo build --release --locked
+$gameData = 'X:\SteamLibrary\steamapps\common\Towers of Babble\TowersOfBabble_Data\StreamingAssets'
+.\target\release\towers-of-babble-rack.exe --data-dir $gameData
 ```
 
-## 操作
+To print one set of results without opening the TUI:
 
-- 直接键入或用终端的粘贴快捷键粘贴字母，例如 `INTONIITYE`。不区分大小写，忽略 ASCII 空白。可以只用一部分牌，重复字母不能超出牌面数量。不识别截图或通配符。
-- `F2` 在**单词速查**和**全牌拆分**之间切换，保留当前牌面和首字母筛选。单词视图的单词、效果、类型分列对齐；`Tab` / `Shift+Tab` 切换分类。类型颜色与文字同时展示，全部视图中每类长词优先，同长度按字母顺序。
-- `F4` 在牌面和首字母框之间切换。输入 `T H`（或 `TH`），单词视图显示 T 或 H 开头的词；拆分视图要求组合同时有 T 开头与 H 开头的词，其他词的首字母不限。空白表示不限，重复首字母只算一次。
-- 全牌拆分每组至少两个拼写不同的词，每张牌只用一次，必须用完；不额外限制一组的词数。默认词数少优先，按 `F3` 在少优先和多优先之间切换，重新搜索并按当前排序最多展示 100 组。表格相邻三列显示组合、词数和各类型的数量。如果搜索达到工作量上限，会提示结果可能不完整。
-- 详情用标题和细分隔线区分内容。单词详情分开显示词名与英文释义、游戏效果、基础属性；拆分详情先显示组合总览，再逐词展示效果和释义。窗口过窄时，详情移到表格下方。
-- `↑` / `↓` 选词或组合；`PgUp` / `PgDn` 翻页；`Shift+↑` / `Shift+↓` 滚动详情；`Backspace` 删除当前输入框的末尾字母；`Ctrl+U` 清空当前框；`Esc` 或 `Ctrl+C` 退出。
+```powershell
+.\target\release\towers-of-babble-rack.exe --data-dir $gameData --query 'I N T O N I I T Y E'
+.\target\release\towers-of-babble-rack.exe --data-dir $gameData --split 'I N T O N I I T Y E'
+```
 
-## 数据范围
+If you have installed a `tobr` launcher on your `PATH`, you can use `tobr` in place of the executable path.
 
-只读本机游戏的 `units.json`、`definitions.json`、`blacklist.txt`，不复制词库、不联网、不读存档。每种拼写只有一个候选，使用游戏选定的释义和分类。按本机测试的 Steam build `27074931`，排除黑名单后有 195,358 条；这不是当前存档或玩法模式的可用词清单。
+## Controls
 
-效果优先显示游戏英文术语（如 `Crit`、`Shred`、`Heal Aura`），详情附中英文简释。数值保留游戏文件中的基础值；不会把基础点数直接当成概率或伤害，也不计算牌面升级、模组叠加、遗物等对局内加成。
+- Type or paste your rack, such as `INTONIITYE`. Case and spaces in pasted letters do not matter. Words may use part of the rack, but cannot use more copies of a letter than you have. Screenshots and wildcards are not supported.
+- **F2** switches between **Word search** and **Full-rack splits**, keeping the rack and initials filter. In Word search, **Tab / Shift+Tab** switches type, and longer words appear first within each type.
+- **F4** switches between **Rack** and **Initials**. With `TH` as the filter, Word search shows words beginning with T **or** H. A full-rack split must contain at least one T word **and** one H word; the other words can start with any letter. An empty filter matches any initial.
+- **↑ / ↓** selects a result. In Word search, while the **Rack** field has focus, press **Space** to spend the selected word's tiles and refresh the results. The top row starts as a preview (`›`); press **↑** to confirm it (`▸`). Select again before spending another word. The remaining rack stays in order and the initials filter stays active. This does not alter the game.
+- **F3** switches between fewest and most words first in Full-rack splits. A split uses every tile exactly once and contains at least two distinct words. The tool displays up to 100 combinations and reports when the search limit may have left results incomplete.
+- **PgUp / PgDn** pages through results. **Shift+↑ / Shift+↓** scrolls details. **Backspace** removes the last letter in the active field; **Ctrl+U** clears that field. **Esc** or **Ctrl+C** quits.
+
+Each type has both a symbol and a color: **▲ Tower** (red), **◆ Harvester** (green), **▶ Action Mod** (blue), and **✦ Quality Mod** (magenta). Split results use the same symbols to show the type mix. Detail sections show game definitions and effects, and move below the table in narrow terminals.
+
+## Game data
+
+The tool reads the installed game's `units.json`, `definitions.json`, and `blacklist.txt` without copying or changing them. It does not read saves or require a network connection. Each spelling uses the game's chosen definition and type. Steam build `27074931` provided 195,358 words after the blacklist was applied; your installed build may differ. The catalog does not account for which words a particular save or game mode allows.
+
+Effects use the game's English names, such as `Crit`, `Shred`, and `Heal Aura`. The numbers are raw base values from the game data, not computed probabilities, damage, or in-game stats after tile upgrades, stacking, or relics.

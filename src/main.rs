@@ -12,8 +12,8 @@ use split::{SplitOrder, Splits};
 const DATA_DIR: &str =
     r"D:\Applications\Steam\steamapps\common\Towers of Babble\TowersOfBabble_Data\StreamingAssets";
 const USAGE: &str = "tobr [--data-dir PATH] [--query LETTERS | --split LETTERS]\n\
-    默认启动 TUI。--query 输出单词；--split 输出用完全部字母的多词组合。\n\
-    --data-dir 指向游戏的 StreamingAssets。";
+    With no query, opens the interactive TUI. --query lists words; --split lists full-rack splits.\n\
+    --data-dir points to the game's StreamingAssets directory.";
 
 fn main() -> Result<()> {
     let mut args = env::args_os().skip(1);
@@ -25,25 +25,25 @@ fn main() -> Result<()> {
                 println!("{USAGE}");
                 return Ok(());
             }
-            Some("--data-dir") => path = args.next().context("--data-dir 需要路径")?.into(),
+            Some("--data-dir") => path = args.next().context("--data-dir requires a path")?.into(),
             Some(option @ ("--query" | "--split")) => {
                 ensure!(
                     query.is_none(),
-                    "--query 与 --split 只能指定一次，不能同时使用"
+                    "Specify only one of --query or --split, once"
                 );
                 let letters = args
                     .next()
-                    .with_context(|| format!("{option} 需要字母串"))?;
-                let rack = Rack::parse(letters.to_str().context("参数需要英文字母")?)?;
+                    .with_context(|| format!("{option} requires a string of letters"))?;
+                let rack = Rack::parse(letters.to_str().context("Expected letters A-Z")?)?;
                 query = Some((rack, option == "--split"));
             }
-            _ => bail!("未知参数：{}\n{USAGE}", arg.to_string_lossy()),
+            _ => bail!("Unknown argument: {}\n{USAGE}", arg.to_string_lossy()),
         }
     }
 
     let catalog = Catalog::load(&path).with_context(|| {
         format!(
-            "无法加载游戏词库，请使用 --data-dir 指向 StreamingAssets（当前：{}）",
+            "Could not load the game catalog. Use --data-dir to specify StreamingAssets (current: {}).",
             path.display()
         )
     })?;

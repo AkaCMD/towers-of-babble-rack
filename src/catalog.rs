@@ -29,10 +29,10 @@ impl Kind {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Tower => "战斗塔",
-            Self::Harvester => "采集器",
-            Self::ModifierAction => "动作模组",
-            Self::ModifierQuality => "特性模组",
+            Self::Tower => "Tower",
+            Self::Harvester => "Harvester",
+            Self::ModifierAction => "Action Mod",
+            Self::ModifierQuality => "Quality Mod",
         }
     }
 }
@@ -92,9 +92,10 @@ struct DefinitionsFile {
 }
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
-    let text = fs::read_to_string(path).with_context(|| format!("无法读取 {}", path.display()))?;
+    let text =
+        fs::read_to_string(path).with_context(|| format!("Could not read {}", path.display()))?;
     serde_json::from_str(text.trim_start_matches('\u{feff}'))
-        .with_context(|| format!("无法解析 {}", path.display()))
+        .with_context(|| format!("Could not parse {}", path.display()))
 }
 
 #[derive(Default)]
@@ -107,7 +108,10 @@ impl Rack {
     pub fn parse(text: &str) -> Result<Self> {
         let mut rack = Self::default();
         for ch in text.chars().filter(|ch| !ch.is_ascii_whitespace()) {
-            ensure!(ch.is_ascii_alphabetic(), "只接受英文字母 A–Z 和空白");
+            ensure!(
+                ch.is_ascii_alphabetic(),
+                "Only letters A-Z and whitespace are allowed"
+            );
             let ch = ch.to_ascii_uppercase();
             rack.letters.push(ch);
             rack.counts[ch as usize - b'A' as usize] += 1;
@@ -121,6 +125,26 @@ impl Rack {
 
     pub fn counts(&self) -> [usize; 26] {
         self.counts
+    }
+
+    pub fn consume(&self, entry: &Entry) -> Option<Self> {
+        if !self.fits(entry) {
+            return None;
+        }
+        let mut needed = entry.counts;
+        let mut counts = self.counts;
+        let mut letters = self.letters.clone();
+        letters.retain(|letter| {
+            let i = letter as usize - b'A' as usize;
+            if needed[i] == 0 {
+                true
+            } else {
+                needed[i] -= 1;
+                counts[i] -= 1;
+                false
+            }
+        });
+        Some(Self { letters, counts })
     }
 
     fn fits(&self, entry: &Entry) -> bool {
@@ -209,8 +233,8 @@ impl Entry {
 
     pub fn definition_line(&self) -> String {
         match &self.definition {
-            Some(def) => format!("英文释义 [{}]：{}", def.p, def.d),
-            None => "游戏未提供该词的英文释义。".into(),
+            Some(def) => format!("Definition [{}]: {}", def.p, def.d),
+            None => "The game provides no definition for this word.".into(),
         }
     }
 
@@ -227,54 +251,50 @@ impl Entry {
             if !lines.is_empty() {
                 lines.push(String::new());
             }
-            let op = match d.op.as_str() {
-                "add" => "add / 加算",
-                "grant" => "grant / 赋予",
-                "mult" => "mult / 乘算",
-                other => other,
-            };
-            lines.extend(effects::details(&d.stat, &format!("{} ({op})", d.value)));
+            lines.extend(effects::details(
+                &d.stat,
+                &format!("{} ({})", d.value, d.op),
+            ));
         }
         if !u.harvest_resources.is_empty() {
             if !lines.is_empty() {
                 lines.push(String::new());
             }
-            lines.push(format!(
-                "Harvest Resources / 采集资源：{}",
-                resource_text(u)
-            ));
+            lines.push(format!("Harvest Resources: {}", resource_text(u)));
             lines.push("Extracts these resources from nearby eligible nodes.".into());
-            lines.push("从附近匹配类型的资源点采集这些资源。".into());
         }
         lines
     }
 
     pub fn base_lines(&self) -> Vec<String> {
         let u = &self.unit;
-        let mut lines = vec![format!("游戏基础字母分 {} · 预算 {}", u.scrabble, u.budget)];
+        let mut lines = vec![format!(
+            "Base letter score {} · Budget {}",
+            u.scrabble, u.budget
+        )];
         let stats: Vec<_> = [
-            ("Damage", "伤害", u.damage),
-            ("Range", "射程", u.range),
-            ("Attack Interval", "攻击间隔", u.attack_interval),
-            ("Health", "生命", u.health),
-            ("Armor", "护甲", u.armor),
-            ("Harvest Amount", "采集量", u.harvest_amount),
-            ("Harvest Interval", "采集间隔", u.harvest_interval),
-            ("Harvest Range", "采集范围", u.harvest_range),
+            ("Damage", u.damage),
+            ("Range", u.range),
+            ("Attack Interval", u.attack_interval),
+            ("Health", u.health),
+            ("Armor", u.armor),
+            ("Harvest Amount", u.harvest_amount),
+            ("Harvest Interval", u.harvest_interval),
+            ("Harvest Range", u.harvest_range),
         ]
         .into_iter()
-        .filter_map(|(en, zh, value)| value.map(|value| format!("{en} {value} ({zh})")))
+        .filter_map(|(name, value)| value.map(|value| format!("{name} {value}")))
         .collect();
         if !stats.is_empty() {
             lines.push(stats.join(" · "));
         }
         if let Some(target) = &u.targeting {
             let target = if target == "nearest" {
-                "Nearest / 最近"
+                "Nearest"
             } else {
                 target
             };
-            lines.push(format!("Targeting / 目标选择：{target}"));
+            lines.push(format!("Targeting: {target}"));
         }
         lines
     }
@@ -284,9 +304,9 @@ fn resource_text(unit: &Unit) -> String {
     unit.harvest_resources
         .iter()
         .map(|name| match name.as_str() {
-            "wood" => "Wood (木材)",
-            "ore" => "Ore (矿石)",
-            "crystal" => "Crystal (水晶)",
+            "wood" => "Wood",
+            "ore" => "Ore",
+            "crystal" => "Crystal",
             other => other,
         })
         .collect::<Vec<_>>()
@@ -299,7 +319,7 @@ impl Catalog {
     pub fn load(dir: &Path) -> Result<Self> {
         let blacklist_path = dir.join("blacklist.txt");
         let blacklist = fs::read_to_string(&blacklist_path)
-            .with_context(|| format!("无法读取 {}", blacklist_path.display()))?;
+            .with_context(|| format!("Could not read {}", blacklist_path.display()))?;
         let blacklist = blacklist
             .trim_start_matches('\u{feff}')
             .lines()
@@ -322,7 +342,7 @@ impl Catalog {
             let word = def.w.clone();
             ensure!(
                 definitions.insert(word.clone(), def).is_none(),
-                "游戏释义中出现重复词条：{word}"
+                "Duplicate game definition: {word}"
             );
         }
         let mut entries = Vec::with_capacity(units.units.len());
@@ -332,13 +352,15 @@ impl Catalog {
             }
             ensure!(
                 !unit.word.is_empty() && unit.word.bytes().all(|b| b.is_ascii_lowercase()),
-                "无效的游戏词条：{}",
+                "Invalid word in the game catalog: {}",
                 unit.word
             );
             let mut counts = [0u8; 26];
             for byte in unit.word.bytes() {
                 let count = &mut counts[(byte - b'a') as usize];
-                *count = count.checked_add(1).context("游戏词条包含过多相同字母")?;
+                *count = count
+                    .checked_add(1)
+                    .context("Game word contains too many copies of one letter")?;
             }
             entries.push(Entry {
                 definition: definitions.remove(&unit.word),
@@ -350,13 +372,16 @@ impl Catalog {
         for pair in entries.windows(2) {
             ensure!(
                 pair[0].word() != pair[1].word(),
-                "游戏单位中出现重复词条：{}",
+                "Duplicate word in the game catalog: {}",
                 pair[0].word()
             );
         }
         // Stable sorting keeps alphabetical order within each equal-length group.
         entries.sort_by_key(|entry| (entry.kind(), Reverse(entry.word().len())));
-        ensure!(!entries.is_empty(), "游戏词库没有可用的词条");
+        ensure!(
+            !entries.is_empty(),
+            "The game catalog contains no usable words"
+        );
         Ok(Self(entries))
     }
 
@@ -428,7 +453,31 @@ pub(crate) mod tests {
                 .any(|entry| entry.word() == "tint")
         );
         assert!(hits[2].definition_line().contains("A metal."));
-        assert!(hits[0].definition_line().contains("未提供"));
+        assert!(hits[0].definition_line().contains("no definition"));
+    }
+
+    #[test]
+    fn consuming_a_word_keeps_remaining_letter_order_and_counts() {
+        let catalog = fixture();
+        let rack = Rack::parse("T I E N T N I T").unwrap();
+        let tint = catalog
+            .search(&rack)
+            .into_iter()
+            .find(|entry| entry.word() == "tint")
+            .unwrap();
+        let remaining = rack.consume(tint).unwrap();
+        assert_eq!(remaining.letters(), "ENIT");
+        assert_eq!(remaining.counts(), Rack::parse("ENIT").unwrap().counts());
+        assert!(remaining.consume(tint).is_none());
+        assert_eq!(remaining.letters(), "ENIT");
+        assert!(
+            Rack::parse("TINT")
+                .unwrap()
+                .consume(tint)
+                .unwrap()
+                .letters()
+                .is_empty()
+        );
     }
 
     #[test]

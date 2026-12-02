@@ -47,6 +47,11 @@ enum InputFocus {
     Initials,
 }
 
+enum Notice {
+    Error(String),
+    Info(String),
+}
+
 struct App<'a> {
     catalog: &'a Catalog,
     rack: Rack,
@@ -58,10 +63,11 @@ struct App<'a> {
     split_order: SplitOrder,
     group: usize,
     table: TableState,
+    selection_confirmed: bool,
     detail_scroll: usize,
     detail_max: usize,
     page_size: usize,
-    message: Option<String>,
+    message: Option<Notice>,
 }
 
 impl<'a> App<'a> {
@@ -77,6 +83,7 @@ impl<'a> App<'a> {
             split_order: SplitOrder::default(),
             group: 0,
             table: TableState::default(),
+            selection_confirmed: false,
             detail_scroll: 0,
             detail_max: 0,
             page_size: 1,
@@ -101,14 +108,7 @@ impl<'a> App<'a> {
 
     fn set_input(&mut self, text: &str) {
         let changed = match self.focus {
-            InputFocus::Rack => Rack::parse(text).map(|rack| {
-                if self.rack.letters() == rack.letters() {
-                    return false;
-                }
-                self.matches = self.catalog.search(&rack);
-                self.rack = rack;
-                true
-            }),
+            InputFocus::Rack => Rack::parse(text).map(|rack| self.replace_rack(rack)),
             InputFocus::Initials => Initials::parse(text).map(|initials| {
                 let changed = self.initials.mask() != initials.mask();
                 self.initials = initials;
@@ -122,8 +122,40 @@ impl<'a> App<'a> {
                 }
                 None
             }
-            Err(error) => Some(error.to_string()),
+            Err(error) => Some(Notice::Error(error.to_string())),
         };
+    }
+
+    fn replace_rack(&mut self, rack: Rack) -> bool {
+        if self.rack.letters() == rack.letters() {
+            return false;
+        }
+        self.matches = self.catalog.search(&rack);
+        self.rack = rack;
+        true
+    }
+
+    fn can_consume(&self) -> bool {
+        self.view == View::Words && self.focus == InputFocus::Rack
+    }
+
+    fn consume_selected(&mut self) {
+        if !self.can_consume() || !self.selection_confirmed {
+            return;
+        }
+        let Some(entry) = self.selected_word() else {
+            return;
+        };
+        let Some(remaining) = self.rack.consume(entry) else {
+            return;
+        };
+        self.replace_rack(remaining);
+        self.refresh();
+        self.message = Some(Notice::Info(format!(
+            "Consumed {} · Tiles left: {}",
+            entry.word().to_ascii_uppercase(),
+            self.rack.letters().len()
+        )));
     }
 
     fn toggle_view(&mut self) {
@@ -132,6 +164,7 @@ impl<'a> App<'a> {
         } else {
             View::Words
         };
+        self.message = None;
         self.refresh();
     }
 
@@ -181,6 +214,12 @@ impl<'a> App<'a> {
             .filter(move |entry| filter.is_none_or(|kind| entry.kind() == kind))
     }
 
+    fn selected_word(&self) -> Option<&'a Entry> {
+        self.table
+            .selected()
+            .and_then(|i| self.visible_words().nth(i))
+    }
+
     fn result_count(&self) -> usize {
         match self.view {
             View::Words => self.visible_words().count(),
@@ -190,6 +229,8 @@ impl<'a> App<'a> {
 
     fn reset_selection(&mut self) {
         self.table = TableState::default().with_selected((self.result_count() != 0).then_some(0));
+        // On some Windows terminals, pasted spaces arrive as ordinary keypresses.
+        self.selection_confirmed = false;
         self.detail_scroll = 0;
     }
 
@@ -197,6 +238,7 @@ impl<'a> App<'a> {
         let Some(current) = self.table.selected() else {
             return;
         };
+        self.selection_confirmed = true;
         let next = current
             .saturating_add_signed(delta)
             .min(self.result_count().saturating_sub(1));
@@ -223,6 +265,11 @@ fn run(terminal: &mut DefaultTerminal, mut app: App<'_>) -> Result<()> {
                     KeyCode::F(4) => app.toggle_focus(),
                     KeyCode::Char('c' | 'C') if ctrl => break,
                     KeyCode::Char('u' | 'U') if ctrl => app.set_input(""),
+                    KeyCode::Char(' ') if !ctrl && !alt && app.can_consume() => {
+                        if key.kind == KeyEventKind::Press {
+                            app.consume_selected();
+                        }
+                    }
                     KeyCode::Char(ch) if !ctrl && !alt => {
                         app.set_input(&format!("{}{ch}", app.input_text()))
                     }
@@ -256,8 +303,8 @@ const TABLE_CHROME: u16 = 8;
 const DETAIL_MIN: u16 = 36;
 const DETAIL_MAX: u16 = 86;
 const EFFECT_WIDTH: u16 = 33;
-const KIND_WIDTH: u16 = 8;
-const WORD_COUNT_WIDTH: u16 = 4;
+const KIND_WIDTH: u16 = 14;
+const WORD_COUNT_WIDTH: u16 = 5;
 const KIND_COUNT_WIDTH: u16 = 16;
 
 fn draw(frame: &mut Frame, app: &mut App<'_>) {
@@ -324,16 +371,16 @@ fn draw(frame: &mut Frame, app: &mut App<'_>) {
         (
             rack_area,
             InputFocus::Rack,
-            " Towers of Babble · 牌面 ",
+            " Towers of Babble · Rack ",
             rack,
-            "输入或粘贴字母",
+            "Type or paste letters",
         ),
         (
             initials_area,
             InputFocus::Initials,
-            " 首字母 · F4 ",
+            " Initials · F4 ",
             app.initials.letters(),
-            "不限（例如 TH）",
+            "Any (e.g. TH)",
         ),
     ] {
         let text = if text.is_empty() {
@@ -356,10 +403,10 @@ fn draw(frame: &mut Frame, app: &mut App<'_>) {
     frame.render_widget(
         Paragraph::new(vec![
             Line::from(vec![
-                active(" 单词速查 ", app.view == View::Words),
+                active(" Word search ", app.view == View::Words),
                 Span::raw(" │ "),
-                active(" 全牌拆分 ", app.view == View::Splits),
-                Span::raw("  F2 切换"),
+                active(" Full-rack splits ", app.view == View::Splits),
+                Span::raw("  F2 Switch"),
             ]),
             categories(app),
         ])
@@ -371,10 +418,14 @@ fn draw(frame: &mut Frame, app: &mut App<'_>) {
     let (table, detail_title, lines) = match app.view {
         View::Words => (
             word_table(app, primary_width),
-            " 单词详情 ",
+            " Word details ",
             word_details(app, width),
         ),
-        View::Splits => (split_table(app), " 拆分详情 ", split_details(app, width)),
+        View::Splits => (
+            split_table(app),
+            " Split details ",
+            split_details(app, width),
+        ),
     };
     app.page_size = usize::from(left.height.saturating_sub(3)).max(1);
     frame.render_stateful_widget(table, left, &mut app.table);
@@ -394,10 +445,13 @@ fn draw(frame: &mut Frame, app: &mut App<'_>) {
     );
 
     let status = if let Some(message) = &app.message {
-        Line::styled(
-            message,
-            Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
-        )
+        match message {
+            Notice::Error(text) => Line::styled(
+                text,
+                Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ),
+            Notice::Info(text) => Line::raw(text),
+        }
     } else if let Some(notice) = app.splits.end.notice() {
         Line::styled(
             notice,
@@ -405,21 +459,26 @@ fn draw(frame: &mut Frame, app: &mut App<'_>) {
         )
     } else {
         Line::raw(format!(
-            "游戏词库：{} 词 · 牌面：{} 张",
+            "Catalog: {} words · Rack tiles: {}",
             app.catalog.len(),
             rack.len()
         ))
     };
-    let guide = if app.view == View::Words {
-        "Tab/Shift+Tab 分类 · ↑↓ 选词 · PgUp/PgDn 翻页"
-    } else {
-        "↑↓ 选组合 · PgUp/PgDn 翻页 · F3 切换词数排序"
+    let guide = match app.view {
+        View::Words if app.can_consume() && app.selection_confirmed => {
+            "Space Consume · Tab Types · ↑/↓ Select · PgUp/PgDn Page"
+        }
+        View::Words if app.can_consume() => {
+            "↑/↓ Select, then Space to consume · Tab Types · PgUp/PgDn Page"
+        }
+        View::Words => "Tab Types · ↑/↓ Select · PgUp/PgDn Page · F4 Back to rack",
+        View::Splits => "↑/↓ Select · PgUp/PgDn Page · F3 Sort by word count",
     };
     frame.render_widget(
         Paragraph::new(vec![
             status,
             Line::raw(guide),
-            Line::raw("Shift+↑↓ 滚详情 · F4 切换输入 · Ctrl+U 清空当前框 · Esc 退出"),
+            Line::raw("Shift+↑/↓ Scroll details · F4 Input · Ctrl+U Clear · Esc Quit"),
         ]),
         footer,
     );
@@ -428,11 +487,11 @@ fn draw(frame: &mut Frame, app: &mut App<'_>) {
 fn categories(app: &App<'_>) -> Line<'static> {
     let mut spans = vec![match app.view {
         View::Words => active(
-            format!(" 全部 {} ", app.initial_matches().count()),
+            format!(" All {} ", app.initial_matches().count()),
             app.group == 0,
         ),
         View::Splits => Span::styled(
-            format!(" {} 组 · 用完全部字母 ", app.splits.groups.len()),
+            format!(" Splits: {} · All tiles ", app.splits.groups.len()),
             Style::new().add_modifier(Modifier::BOLD),
         ),
     }];
@@ -441,12 +500,12 @@ fn categories(app: &App<'_>) -> Line<'static> {
             View::Words => (
                 format!(
                     " {} {} ",
-                    kind.label(),
+                    kind_label(kind),
                     app.initial_matches().filter(|e| e.kind() == kind).count()
                 ),
                 app.group == i + 1,
             ),
-            View::Splits => (format!(" {} ", kind.label()), false),
+            View::Splits => (format!(" {} ", kind_label(kind)), false),
         };
         spans.push(Span::styled(
             label,
@@ -468,12 +527,12 @@ fn word_table(app: &App<'_>, width: u16) -> Table<'static> {
                 Cell::from(entry.word().to_ascii_uppercase())
                     .style(Style::new().add_modifier(Modifier::BOLD)),
                 Cell::from(entry.summary()),
-                Cell::from(entry.kind().label()).style(kind_style(entry.kind())),
+                Cell::from(kind_label(entry.kind())).style(kind_style(entry.kind())),
             ])
         })
         .collect();
     if rows.is_empty() && !app.rack.letters().is_empty() {
-        rows.push(Row::new(["", "当前筛选无匹配词", ""]));
+        rows.push(Row::new(["", "No matching words", ""]));
     }
     table(
         rows,
@@ -482,9 +541,14 @@ fn word_table(app: &App<'_>, width: u16) -> Table<'static> {
             Constraint::Min(0),
             Constraint::Length(KIND_WIDTH),
         ],
-        ["单词", "效果", "类型"],
-        " 候选词 ",
+        ["Word", "Effect", "Type"],
+        " Candidates ",
     )
+    .highlight_symbol(if app.selection_confirmed {
+        "▸ "
+    } else {
+        "› "
+    })
 }
 
 fn split_table(app: &App<'_>) -> Table<'static> {
@@ -512,11 +576,11 @@ fn split_table(app: &App<'_>) -> Table<'static> {
         .collect();
     if rows.is_empty() && !app.rack.letters().is_empty() {
         let message = if app.splits.end.notice().is_some() {
-            "暂未找到，搜索未完成"
+            "No match yet; search limited"
         } else if !app.initials.letters().is_empty() {
-            "没有符合筛选的全牌拆分"
+            "No split matches the filter"
         } else {
-            "没有用完全部字母的多词拆分"
+            "No full-rack split"
         };
         rows.push(Row::new([message, "", ""]));
     }
@@ -527,22 +591,18 @@ fn split_table(app: &App<'_>) -> Table<'static> {
             Constraint::Length(WORD_COUNT_WIDTH),
             Constraint::Length(KIND_COUNT_WIDTH),
         ],
-        ["拆分组合", "词数", "类型数"],
+        ["Combination", "Words", "Type mix"],
         match app.split_order {
-            SplitOrder::FewestFirst => " 全牌组合 · 词数少优先 ",
-            SplitOrder::MostFirst => " 全牌组合 · 词数多优先 ",
+            SplitOrder::FewestFirst => " Full-rack splits · Fewest words first ",
+            SplitOrder::MostFirst => " Full-rack splits · Most words first ",
         },
     )
 }
 
 fn word_details(app: &App<'_>, width: usize) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
-    let Some(entry) = app
-        .table
-        .selected()
-        .and_then(|i| app.visible_words().nth(i))
-    else {
-        append_wrapped(&mut lines, "使用 ↑/↓ 选词查看游戏数据。", width);
+    let Some(entry) = app.selected_word() else {
+        append_wrapped(&mut lines, "Use ↑/↓ to select a word.", width);
         return lines;
     };
     append_heading(&mut lines, word_heading(entry), width);
@@ -551,16 +611,16 @@ fn word_details(app: &App<'_>, width: usize) -> Vec<Line<'static>> {
     let effects = entry.effect_lines();
     if !effects.is_empty() {
         let title = match entry.kind() {
-            Kind::Tower => "特殊效果",
-            Kind::Harvester => "采集与效果",
-            Kind::ModifierAction | Kind::ModifierQuality => "模组效果",
+            Kind::Tower => "Special effects",
+            Kind::Harvester => "Harvesting and effects",
+            Kind::ModifierAction | Kind::ModifierQuality => "Mod effects",
         };
         append_heading(&mut lines, Span::raw(title), width);
         for effect in effects {
             append_wrapped(&mut lines, &effect, width);
         }
     }
-    append_heading(&mut lines, Span::raw("基础属性"), width);
+    append_heading(&mut lines, Span::raw("Base stats"), width);
     for stat in entry.base_lines() {
         append_wrapped(&mut lines, &stat, width);
     }
@@ -572,30 +632,30 @@ fn split_details(app: &App<'_>, width: usize) -> Vec<Line<'static>> {
     let Some(group) = app.table.selected().and_then(|i| app.splits.groups.get(i)) else {
         append_wrapped(
             &mut lines,
-            "每组至少两个不同的游戏词，每张牌只用一次。",
+            "A split uses every tile exactly once and contains at least two distinct words.",
             width,
         );
         return lines;
     };
-    append_heading(&mut lines, Span::raw("组合总览"), width);
+    append_heading(&mut lines, Span::raw("Overview"), width);
     append_wrapped(
         &mut lines,
         &format!(
-            "{} 张牌 · {} 个词 · 剩余 0",
+            "{} tiles · {} words · 0 left",
             app.rack.letters().len(),
             group.len()
         ),
         width,
     );
     let mut composition = type_tags(group);
-    composition.spans.insert(0, Span::raw("类型  "));
+    composition.spans.insert(0, Span::raw("Types  "));
     lines.push(composition);
 
     for entry in group {
         append_heading(&mut lines, word_heading(entry), width);
         let effect = entry.summary();
         if !effect.is_empty() {
-            append_wrapped(&mut lines, &format!("效果  {effect}"), width);
+            append_wrapped(&mut lines, &format!("Effect: {effect}"), width);
         }
         append_wrapped(&mut lines, &entry.definition_line(), width);
     }
@@ -607,7 +667,7 @@ fn word_heading(entry: &Entry) -> Span<'static> {
         format!(
             "{} · {}",
             entry.word().to_ascii_uppercase(),
-            entry.kind().label()
+            kind_label(entry.kind())
         ),
         kind_style(entry.kind()),
     )
@@ -640,8 +700,7 @@ fn append_wrapped(lines: &mut Vec<Line<'static>>, text: &str, width: usize) {
 fn type_tags(group: &[&Entry]) -> Line<'static> {
     let tags = Kind::ALL.into_iter().filter_map(|kind| {
         let count = group.iter().filter(|entry| entry.kind() == kind).count();
-        (count != 0)
-            .then(|| Span::styled(format!("{}{count} ", short_kind(kind)), kind_style(kind)))
+        (count != 0).then(|| Span::styled(format!("{}{count} ", kind_icon(kind)), kind_style(kind)))
     });
     Line::from(tags.collect::<Vec<_>>())
 }
@@ -679,13 +738,17 @@ fn kind_style(kind: Kind) -> Style {
     })
 }
 
-fn short_kind(kind: Kind) -> &'static str {
+fn kind_icon(kind: Kind) -> &'static str {
     match kind {
-        Kind::Tower => "塔",
-        Kind::Harvester => "采",
-        Kind::ModifierAction => "动",
-        Kind::ModifierQuality => "特",
+        Kind::Tower => "▲",
+        Kind::Harvester => "◆",
+        Kind::ModifierAction => "▶",
+        Kind::ModifierQuality => "✦",
     }
+}
+
+fn kind_label(kind: Kind) -> String {
+    format!("{} {}", kind_icon(kind), kind.label())
 }
 
 fn active(label: impl Into<String>, active: bool) -> Span<'static> {
@@ -705,6 +768,38 @@ mod tests {
     use ratatui::{Terminal, backend::TestBackend};
 
     #[test]
+    fn consumption_uses_the_selection_and_respects_the_view_and_focus() {
+        let catalog = crate::catalog::tests::fixture();
+        let mut app = App::new(&catalog);
+        app.set_input("TIENTNIT");
+        app.consume_selected(); // Auto-preview is not an explicit selection.
+        assert_eq!(app.rack.letters(), "TIENTNIT");
+        app.toggle_view();
+        app.consume_selected();
+        assert_eq!(app.rack.letters(), "TIENTNIT");
+        app.toggle_view();
+        app.toggle_focus();
+        app.set_input("T");
+        let tint = app
+            .visible_words()
+            .position(|entry| entry.word() == "tint")
+            .unwrap();
+        assert_ne!(tint, 0);
+        app.move_selection(tint as isize);
+        app.consume_selected();
+        assert_eq!(app.rack.letters(), "TIENTNIT");
+        app.toggle_focus();
+        app.consume_selected();
+        assert_eq!(app.rack.letters(), "ENIT");
+        assert_eq!(app.initials.letters(), "T");
+        assert!(app.visible_words().map(Entry::word).eq(["tin", "tie"]));
+        assert_eq!(app.selected_word().map(Entry::word), Some("tin"));
+        assert!(!app.selection_confirmed);
+        app.consume_selected(); // No consecutive consumption without a new selection.
+        assert_eq!(app.rack.letters(), "ENIT");
+    }
+
+    #[test]
     fn selected_combination_and_its_detail_keep_the_base_type_palette() {
         let catalog = crate::catalog::tests::fixture();
         let mut app = App::new(&catalog);
@@ -722,9 +817,18 @@ mod tests {
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         let buffer = terminal.backend().buffer();
         let mut net_labels = 0;
+        let mut harvester_icons = 0;
         let mut selected_marker = false;
         for y in 6..buffer.area.height {
-            selected_marker |= (0..buffer.area.width).any(|x| buffer[(x, y)].symbol() == "▸");
+            for x in 0..buffer.area.width {
+                let cell = &buffer[(x, y)];
+                selected_marker |= cell.symbol() == "▸";
+                if cell.symbol() == "◆" {
+                    assert_eq!(cell.fg, Color::Green);
+                    assert!(!cell.modifier.contains(Modifier::BOLD));
+                    harvester_icons += 1;
+                }
+            }
             for x in 0..buffer.area.width - 2 {
                 if [
                     buffer[(x, y)].symbol(),
@@ -746,6 +850,10 @@ mod tests {
             }
         }
         assert!(net_labels >= 2, "show NET in both the list and detail");
+        assert!(harvester_icons >= 2, "show harvester icons in both panes");
+        for kind in Kind::ALL {
+            assert!(Span::raw(kind_label(kind)).width() <= usize::from(KIND_WIDTH));
+        }
         assert!(selected_marker);
     }
 }

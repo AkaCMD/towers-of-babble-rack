@@ -22,8 +22,8 @@ impl SearchEnd {
     pub fn notice(self) -> Option<&'static str> {
         match self {
             Self::Complete => None,
-            Self::ResultLimit => Some("仅展示最先找到的 100 组"),
-            Self::WorkLimit => Some("已达搜索预算，结果可能不完整"),
+            Self::ResultLimit => Some("Showing the first 100 combinations"),
+            Self::WorkLimit => Some("Search limit reached. Results may be incomplete."),
         }
     }
 }
