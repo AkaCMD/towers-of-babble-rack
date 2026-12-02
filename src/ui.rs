@@ -5,12 +5,13 @@ use ratatui::{
     DefaultTerminal, Frame,
     crossterm::{
         event::{
-            self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind,
-            KeyModifiers,
+            self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste,
+            EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton,
+            MouseEvent, MouseEventKind,
         },
         execute,
     },
-    layout::{Constraint, Layout},
+    layout::{Constraint, Layout, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Cell, HighlightSpacing, Paragraph, Row, Table, TableState, Wrap},
@@ -18,18 +19,21 @@ use ratatui::{
 
 use crate::{
     catalog::{Catalog, Entry, Initials, Kind, Rack},
+    level_mods::{LevelMods, Rule},
     split::{SplitOrder, Splits},
 };
 
 pub fn start(catalog: &Catalog) -> Result<()> {
     let mut terminal = ratatui::try_init()?;
     let result = (|| -> Result<()> {
-        execute!(io::stdout(), EnableBracketedPaste)?;
+        execute!(io::stdout(), EnableBracketedPaste, EnableMouseCapture)?;
         run(&mut terminal, App::new(catalog))
     })();
+    let disable_mouse = execute!(io::stdout(), DisableMouseCapture);
     let disable_paste = execute!(io::stdout(), DisableBracketedPaste);
     let restore = ratatui::try_restore();
     result?;
+    disable_mouse?;
     disable_paste?;
     restore?;
     Ok(())
@@ -52,6 +56,42 @@ enum Notice {
     Info(String),
 }
 
+#[derive(Clone, Copy)]
+enum Click {
+    Focus(InputFocus),
+    View(View),
+    Group(usize),
+    Sort,
+    OpenMods,
+    CloseMods,
+    ClearMods,
+    SelectRule(usize),
+    ToggleRule(usize),
+    AdjustRule(usize, isize),
+}
+
+#[derive(Default)]
+struct HitAreas {
+    buttons: Vec<(Rect, Click)>,
+    rows: Rect,
+    details: Rect,
+}
+
+impl HitAreas {
+    fn button(&mut self, area: Rect, click: Click) {
+        if !area.is_empty() {
+            self.buttons.push((area, click));
+        }
+    }
+}
+
+#[derive(Default)]
+struct ModsPanel {
+    draft: LevelMods,
+    selected: usize,
+    offset: usize,
+}
+
 struct App<'a> {
     catalog: &'a Catalog,
     rack: Rack,
@@ -59,6 +99,9 @@ struct App<'a> {
     focus: InputFocus,
     view: View,
     matches: Vec<&'a Entry>,
+    level_mods: LevelMods,
+    mods_panel: Option<ModsPanel>,
+    hits: HitAreas,
     splits: Splits<'a>,
     split_order: SplitOrder,
     group: usize,
@@ -79,6 +122,9 @@ impl<'a> App<'a> {
             focus: InputFocus::Rack,
             view: View::Words,
             matches: Vec::new(),
+            level_mods: LevelMods::default(),
+            mods_panel: None,
+            hits: HitAreas::default(),
             splits: Splits::default(),
             split_order: SplitOrder::default(),
             group: 0,
@@ -99,11 +145,17 @@ impl<'a> App<'a> {
     }
 
     fn toggle_focus(&mut self) {
-        self.focus = match self.focus {
+        self.focus_input(match self.focus {
             InputFocus::Rack => InputFocus::Initials,
             InputFocus::Initials => InputFocus::Rack,
-        };
-        self.message = None;
+        });
+    }
+
+    fn focus_input(&mut self, focus: InputFocus) {
+        if self.focus != focus {
+            self.focus = focus;
+            self.message = None;
+        }
     }
 
     fn set_input(&mut self, text: &str) {
@@ -130,9 +182,32 @@ impl<'a> App<'a> {
         if self.rack.letters() == rack.letters() {
             return false;
         }
-        self.matches = self.catalog.search(&rack);
         self.rack = rack;
+        self.search_rack();
         true
+    }
+
+    fn search_rack(&mut self) {
+        self.matches = self.catalog.search(&self.rack);
+        self.matches.retain(|entry| self.level_mods.matches(entry));
+    }
+
+    fn open_mods(&mut self) {
+        self.mods_panel = Some(ModsPanel {
+            draft: self.level_mods.clone(),
+            ..ModsPanel::default()
+        });
+    }
+
+    fn apply_mods(&mut self) {
+        if let Some(panel) = self.mods_panel.take()
+            && self.level_mods != panel.draft
+        {
+            self.level_mods = panel.draft;
+            self.search_rack();
+            self.refresh();
+            self.message = None;
+        }
     }
 
     fn can_consume(&self) -> bool {
@@ -159,13 +234,19 @@ impl<'a> App<'a> {
     }
 
     fn toggle_view(&mut self) {
-        self.view = if self.view == View::Words {
+        self.set_view(if self.view == View::Words {
             View::Splits
         } else {
             View::Words
-        };
-        self.message = None;
-        self.refresh();
+        });
+    }
+
+    fn set_view(&mut self, view: View) {
+        if self.view != view {
+            self.view = view;
+            self.message = None;
+            self.refresh();
+        }
     }
 
     fn toggle_split_order(&mut self) {
@@ -193,8 +274,14 @@ impl<'a> App<'a> {
         }
         let groups = Kind::ALL.len() + 1;
         let step = if backwards { groups - 1 } else { 1 };
-        self.group = (self.group + step) % groups;
-        self.reset_selection();
+        self.set_group((self.group + step) % groups);
+    }
+
+    fn set_group(&mut self, group: usize) {
+        if self.view == View::Words && self.group != group {
+            self.group = group;
+            self.reset_selection();
+        }
     }
 
     fn group_kind(&self) -> Option<Kind> {
@@ -238,13 +325,110 @@ impl<'a> App<'a> {
         let Some(current) = self.table.selected() else {
             return;
         };
-        self.selection_confirmed = true;
-        let next = current
+        self.select_result(
+            current
+                .saturating_add_signed(delta)
+                .min(self.result_count() - 1),
+        );
+    }
+
+    fn select_result(&mut self, index: usize) {
+        if index < self.result_count() {
+            self.selection_confirmed = true;
+            if self.table.selected() != Some(index) {
+                self.table.select(Some(index));
+                self.detail_scroll = 0;
+            }
+        }
+    }
+
+    fn scroll_details(&mut self, delta: isize) {
+        self.detail_scroll = self
+            .detail_scroll
             .saturating_add_signed(delta)
-            .min(self.result_count().saturating_sub(1));
-        if next != current {
-            self.table.select(Some(next));
-            self.detail_scroll = 0;
+            .min(self.detail_max);
+    }
+
+    fn click(&mut self, action: Click) {
+        match action {
+            Click::Focus(focus) => self.focus_input(focus),
+            Click::View(view) => self.set_view(view),
+            Click::Group(group) => self.set_group(group),
+            Click::Sort => self.toggle_split_order(),
+            Click::OpenMods => self.open_mods(),
+            Click::CloseMods => self.apply_mods(),
+            Click::ClearMods => {
+                if let Some(panel) = &mut self.mods_panel {
+                    panel.draft = LevelMods::default();
+                }
+            }
+            Click::SelectRule(i) | Click::ToggleRule(i) | Click::AdjustRule(i, _) => {
+                if let Some(panel) = &mut self.mods_panel {
+                    panel.selected = i;
+                    match action {
+                        Click::ToggleRule(_) => panel.draft.toggle(i),
+                        Click::AdjustRule(_, delta) => panel.draft.adjust(i, delta),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    fn mouse(&mut self, event: MouseEvent) {
+        let pos = Position::new(event.column, event.row);
+        match event.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some((_, action)) = self
+                    .hits
+                    .buttons
+                    .iter()
+                    .find(|(area, _)| area.contains(pos))
+                {
+                    self.click(*action);
+                } else if self.hits.rows.contains(pos) {
+                    let index = self.table.offset() + usize::from(pos.y - self.hits.rows.y);
+                    self.select_result(index);
+                }
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let step = if event.kind == MouseEventKind::ScrollUp {
+                    -1
+                } else {
+                    1
+                };
+                if let Some(panel) = &mut self.mods_panel {
+                    panel.move_selection(step);
+                } else if self.hits.details.contains(pos) {
+                    self.scroll_details(3 * step);
+                } else if self.hits.rows.contains(pos) {
+                    let selected = self.table.selected();
+                    let confirmed = self.selection_confirmed;
+                    self.move_selection(step);
+                    self.selection_confirmed = confirmed && self.table.selected() == selected;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl ModsPanel {
+    fn move_selection(&mut self, delta: isize) {
+        self.selected = self
+            .selected
+            .saturating_add_signed(delta)
+            .min(Rule::ALL.len() - 1);
+    }
+
+    fn key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Up => self.move_selection(-1),
+            KeyCode::Down => self.move_selection(1),
+            KeyCode::Char(' ') => self.draft.toggle(self.selected),
+            KeyCode::Left | KeyCode::Char('-') => self.draft.adjust(self.selected, -1),
+            KeyCode::Right | KeyCode::Char('+') => self.draft.adjust(self.selected, 1),
+            _ => {}
         }
     }
 }
@@ -253,17 +437,33 @@ fn run(terminal: &mut DefaultTerminal, mut app: App<'_>) -> Result<()> {
     loop {
         terminal.draw(|frame| draw(frame, &mut app))?;
         match event::read()? {
-            Event::Paste(text) => app.set_input(&format!("{}{text}", app.input_text())),
+            Event::Mouse(mouse) => app.mouse(mouse),
+            Event::Paste(text) if app.mods_panel.is_none() => {
+                app.set_input(&format!("{}{text}", app.input_text()));
+            }
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                 let alt = key.modifiers.contains(KeyModifiers::ALT);
                 let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+                if ctrl && matches!(key.code, KeyCode::Char('c' | 'C')) {
+                    break;
+                }
+                if let Some(panel) = &mut app.mods_panel {
+                    match key.code {
+                        KeyCode::Enter | KeyCode::F(5) => app.apply_mods(),
+                        KeyCode::Esc => app.mods_panel = None,
+                        KeyCode::Char('u' | 'U') if ctrl => panel.draft = LevelMods::default(),
+                        code if !ctrl && !alt => panel.key(code),
+                        _ => {}
+                    }
+                    continue;
+                }
                 match key.code {
                     KeyCode::Esc => break,
                     KeyCode::F(2) => app.toggle_view(),
                     KeyCode::F(3) => app.toggle_split_order(),
                     KeyCode::F(4) => app.toggle_focus(),
-                    KeyCode::Char('c' | 'C') if ctrl => break,
+                    KeyCode::F(5) => app.open_mods(),
                     KeyCode::Char('u' | 'U') if ctrl => app.set_input(""),
                     KeyCode::Char(' ') if !ctrl && !alt && app.can_consume() => {
                         if key.kind == KeyEventKind::Press {
@@ -281,10 +481,8 @@ fn run(terminal: &mut DefaultTerminal, mut app: App<'_>) -> Result<()> {
                     KeyCode::Tab | KeyCode::BackTab => {
                         app.cycle_group(shift || key.code == KeyCode::BackTab)
                     }
-                    KeyCode::Down if shift => {
-                        app.detail_scroll = (app.detail_scroll + 1).min(app.detail_max)
-                    }
-                    KeyCode::Up if shift => app.detail_scroll = app.detail_scroll.saturating_sub(1),
+                    KeyCode::Down if shift => app.scroll_details(1),
+                    KeyCode::Up if shift => app.scroll_details(-1),
                     KeyCode::Down => app.move_selection(1),
                     KeyCode::Up => app.move_selection(-1),
                     KeyCode::PageDown => app.move_selection(app.page_size as isize),
@@ -308,6 +506,11 @@ const WORD_COUNT_WIDTH: u16 = 5;
 const KIND_COUNT_WIDTH: u16 = 16;
 
 fn draw(frame: &mut Frame, app: &mut App<'_>) {
+    app.hits = HitAreas::default();
+    if let Some(panel) = &mut app.mods_panel {
+        draw_mods(frame, panel, &mut app.hits);
+        return;
+    }
     let (primary_width, table_width) = match app.view {
         View::Words => {
             let width = app
@@ -398,21 +601,36 @@ fn draw(frame: &mut Frame, app: &mut App<'_>) {
             Style::default()
         });
         frame.render_widget(Paragraph::new(Line::from(text)).block(outline), area);
+        app.hits.button(area, Click::Focus(field));
     }
 
-    frame.render_widget(
-        Paragraph::new(vec![
-            Line::from(vec![
-                active(" Word search ", app.view == View::Words),
-                Span::raw(" │ "),
-                active(" Full-rack splits ", app.view == View::Splits),
-                Span::raw("  F2 Switch"),
-            ]),
-            categories(app),
-        ])
-        .wrap(Wrap { trim: true }),
-        controls,
-    );
+    let [tabs, types] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(controls);
+    let tab_items = [
+        (
+            active(" Word search ", app.view == View::Words),
+            Some(Click::View(View::Words)),
+        ),
+        (
+            active(" Full-rack splits ", app.view == View::Splits),
+            Some(Click::View(View::Splits)),
+        ),
+        (
+            active(
+                format!(" Level Mods ({}), F5 ", app.level_mods.count()),
+                app.level_mods.count() != 0,
+            ),
+            Some(Click::OpenMods),
+        ),
+    ];
+    draw_buttons(frame, &mut app.hits, tabs, tab_items);
+    let view = app.view;
+    let type_items = categories(app)
+        .spans
+        .into_iter()
+        .enumerate()
+        .map(|(i, span)| (span, (view == View::Words).then_some(Click::Group(i))));
+    draw_buttons(frame, &mut app.hits, types, type_items);
 
     let width = usize::from(right.width.saturating_sub(2)).max(1);
     let (table, detail_title, lines) = match app.view {
@@ -427,7 +645,20 @@ fn draw(frame: &mut Frame, app: &mut App<'_>) {
             split_details(app, width),
         ),
     };
-    app.page_size = usize::from(left.height.saturating_sub(3)).max(1);
+    app.hits.rows = Rect::new(
+        left.x.saturating_add(1),
+        left.y.saturating_add(2),
+        left.width.saturating_sub(2),
+        left.height.saturating_sub(3),
+    );
+    app.hits.details = right;
+    if app.view == View::Splits {
+        app.hits.button(
+            Rect::new(left.x, left.y, left.width, left.height.min(1)),
+            Click::Sort,
+        );
+    }
+    app.page_size = usize::from(app.hits.rows.height).max(1);
     frame.render_stateful_widget(table, left, &mut app.table);
     app.detail_max = lines
         .len()
@@ -484,6 +715,128 @@ fn draw(frame: &mut Frame, app: &mut App<'_>) {
     );
 }
 
+fn draw_buttons<'a>(
+    frame: &mut Frame,
+    hits: &mut HitAreas,
+    area: Rect,
+    items: impl IntoIterator<Item = (Span<'a>, Option<Click>)>,
+) {
+    let mut x = area.x;
+    let mut y = area.y;
+    for (item, action) in items {
+        let width = u16::try_from(item.width())
+            .unwrap_or(u16::MAX)
+            .min(area.width);
+        if area.height > 1 && x != area.x && x.saturating_add(width) > area.right() {
+            x = area.x;
+            y += 1;
+        }
+        if y >= area.bottom() || x >= area.right() {
+            break;
+        }
+        let rect = Rect::new(x, y, width.min(area.right() - x), 1);
+        frame.render_widget(Paragraph::new(Line::from(item)), rect);
+        if let Some(action) = action {
+            hits.button(rect, action);
+        }
+        x = rect.right();
+    }
+}
+
+fn draw_mods(frame: &mut Frame, panel: &mut ModsPanel, hits: &mut HitAreas) {
+    let mut area = frame.area();
+    area.width = area.width.min(76);
+    let block = section(" Level Mods · Match your current level ");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let [intro, actions, list, footer] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(2),
+    ])
+    .areas(inner);
+    frame.render_widget(
+        Paragraph::new(
+            "Check the spelling rules shown in-game. Difficulty alone does not select the rules.",
+        )
+        .wrap(Wrap { trim: true }),
+        intro,
+    );
+    draw_buttons(
+        frame,
+        hits,
+        actions,
+        [
+            (active(" Apply (Enter) ", true), Some(Click::CloseMods)),
+            (Span::raw(" Clear all "), Some(Click::ClearMods)),
+        ],
+    );
+    let visible = usize::from(list.height);
+    if visible != 0 {
+        panel.offset = panel
+            .offset
+            .min(panel.selected)
+            .max((panel.selected + 1).saturating_sub(visible));
+        for (line, (i, rule)) in Rule::ALL
+            .into_iter()
+            .enumerate()
+            .skip(panel.offset)
+            .take(visible)
+            .enumerate()
+        {
+            let row = Rect::new(list.x, list.y + line as u16, list.width, 1);
+            let value = panel.draft.value_label(i);
+            let [check, label, adjust] = Layout::horizontal([
+                Constraint::Length(5),
+                Constraint::Min(0),
+                Constraint::Length(if value.is_some() { 10 } else { 0 }),
+            ])
+            .areas(row);
+            let checked = if panel.draft.enabled(i) { "[x]" } else { "[ ]" };
+            frame.render_widget(
+                Paragraph::new(Line::from(active(
+                    format!("{checked} "),
+                    panel.selected == i,
+                ))),
+                check,
+            );
+            hits.button(check, Click::ToggleRule(i));
+            frame.render_widget(
+                Paragraph::new(Line::from(active(rule.label(), panel.selected == i))),
+                label,
+            );
+            hits.button(label, Click::ToggleRule(i));
+            if let Some(value) = value {
+                draw_buttons(
+                    frame,
+                    hits,
+                    adjust,
+                    [
+                        (Span::raw("[-]"), Some(Click::AdjustRule(i, -1))),
+                        (
+                            Span::raw(format!(" {value:>2} ")),
+                            Some(Click::SelectRule(i)),
+                        ),
+                        (Span::raw("[+]"), Some(Click::AdjustRule(i, 1))),
+                    ],
+                );
+            }
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::raw(format!(
+                "Rule {}/{} · ↑/↓ Move · Space Toggle · ←/→ Value",
+                panel.selected + 1,
+                Rule::ALL.len()
+            )),
+            Line::raw("Enter/F5 Apply · Esc Cancel · Ctrl+U Clear all"),
+        ]),
+        footer,
+    );
+}
+
 fn categories(app: &App<'_>) -> Line<'static> {
     let mut spans = vec![match app.view {
         View::Words => active(
@@ -535,6 +888,7 @@ fn word_table(app: &App<'_>, width: u16) -> Table<'static> {
         rows.push(Row::new(["", "No matching words", ""]));
     }
     table(
+        app,
         rows,
         [
             Constraint::Length(width),
@@ -544,11 +898,6 @@ fn word_table(app: &App<'_>, width: u16) -> Table<'static> {
         ["Word", "Effect", "Type"],
         " Candidates ",
     )
-    .highlight_symbol(if app.selection_confirmed {
-        "▸ "
-    } else {
-        "› "
-    })
 }
 
 fn split_table(app: &App<'_>) -> Table<'static> {
@@ -577,14 +926,15 @@ fn split_table(app: &App<'_>) -> Table<'static> {
     if rows.is_empty() && !app.rack.letters().is_empty() {
         let message = if app.splits.end.notice().is_some() {
             "No match yet; search limited"
-        } else if !app.initials.letters().is_empty() {
-            "No split matches the filter"
+        } else if !app.initials.letters().is_empty() || app.level_mods.count() != 0 {
+            "No split matches the filters"
         } else {
             "No full-rack split"
         };
         rows.push(Row::new([message, "", ""]));
     }
     table(
+        app,
         rows,
         [
             Constraint::Min(0),
@@ -711,21 +1061,32 @@ fn section(title: &'static str) -> Block<'static> {
         .title(title)
 }
 
+const SELECTED_BG: Color = Color::Rgb(202, 215, 228);
+const SELECTED_FG: Color = Color::Rgb(37, 52, 66);
+
 fn table<const N: usize>(
+    app: &App<'_>,
     rows: Vec<Row<'static>>,
     widths: [Constraint; N],
     headings: [&'static str; N],
     title: &'static str,
 ) -> Table<'static> {
+    let confirmed = app.selection_confirmed;
+    let selected = app.table.selected();
+    // A row style supplies the default text color without overriding type-colored cells.
+    let rows = rows.into_iter().enumerate().map(|(i, row)| {
+        if confirmed && selected == Some(i) {
+            row.style(Style::new().bg(SELECTED_BG).fg(SELECTED_FG))
+        } else {
+            row
+        }
+    });
     Table::new(rows, widths)
         .header(Row::new(headings).style(Style::new().add_modifier(Modifier::BOLD)))
         .block(section(title))
         .column_spacing(2)
         .highlight_spacing(HighlightSpacing::Always)
-        .highlight_symbol(Span::styled(
-            "▸ ",
-            Style::new().add_modifier(Modifier::BOLD),
-        ))
+        .highlight_symbol(if confirmed { "▸ " } else { "› " })
 }
 
 fn kind_style(kind: Kind) -> Style {
@@ -799,6 +1160,134 @@ mod tests {
         assert_eq!(app.rack.letters(), "ENIT");
     }
 
+    fn click_area(app: &mut App<'_>, area: Rect) {
+        app.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: area.x,
+            row: area.y,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+
+    fn button(app: &App<'_>, matches: impl Fn(Click) -> bool) -> Rect {
+        app.hits
+            .buttons
+            .iter()
+            .find(|(_, action)| matches(*action))
+            .unwrap()
+            .0
+    }
+
+    #[test]
+    fn mouse_focus_selection_and_mods_work_in_both_views() {
+        for width in [68, 120] {
+            let catalog = crate::catalog::tests::fixture();
+            let mut app = App::new(&catalog);
+            app.set_input("TINTNET");
+            let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+
+            let initials = button(&app, |c| matches!(c, Click::Focus(InputFocus::Initials)));
+            click_area(&mut app, initials);
+            app.set_input("T");
+            assert_eq!(app.initials.letters(), "T");
+            let rows = app.hits.rows;
+            click_area(&mut app, Rect::new(rows.x, rows.y + 1, 1, 1));
+            assert_eq!(app.table.selected(), Some(1));
+            assert!(app.selection_confirmed);
+
+            let mods = button(&app, |c| matches!(c, Click::OpenMods));
+            click_area(&mut app, mods);
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            let min_length_plus = button(&app, |c| matches!(c, Click::AdjustRule(0, 1)));
+            click_area(&mut app, min_length_plus);
+            assert_eq!(
+                app.mods_panel
+                    .as_ref()
+                    .unwrap()
+                    .draft
+                    .value_label(0)
+                    .as_deref(),
+                Some("4")
+            );
+            click_area(&mut app, min_length_plus); // 5+ letters
+            let apply = button(&app, |c| matches!(c, Click::CloseMods));
+            click_area(&mut app, apply);
+            assert_eq!(app.level_mods.count(), 1);
+            assert!(!app.selection_confirmed);
+            assert!(!app.visible_words().any(|entry| entry.word() == "tint"));
+
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            let splits = button(&app, |c| matches!(c, Click::View(View::Splits)));
+            click_area(&mut app, splits);
+            assert!(app.splits.groups.is_empty());
+            app.open_mods();
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            let clear = button(&app, |c| matches!(c, Click::ClearMods));
+            click_area(&mut app, clear);
+            assert_eq!(
+                app.level_mods.count(),
+                1,
+                "clear must not affect results until applied"
+            );
+            click_area(&mut app, apply);
+            assert!(
+                app.splits
+                    .groups
+                    .iter()
+                    .any(|group| group.iter().map(|e| e.word()).eq(["tint", "net"]))
+            );
+        }
+    }
+
+    #[test]
+    fn clicking_a_scrolled_table_uses_the_visible_result_offset() {
+        let catalog = crate::catalog::tests::fixture();
+        let mut app = App::new(&catalog);
+        app.set_input("INTONIITYE");
+        let mut terminal = Terminal::new(TestBackend::new(120, 14)).unwrap();
+        app.move_selection(5);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let offset = app.table.offset();
+        assert!(offset > 0);
+        let rows = app.hits.rows;
+        click_area(&mut app, rows);
+        assert_eq!(app.table.selected(), Some(offset));
+    }
+
+    #[test]
+    fn only_confirmed_results_get_a_full_row_background() {
+        let catalog = crate::catalog::tests::fixture();
+        let mut app = App::new(&catalog);
+        app.set_input("TIENTNIT");
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let rows = app.hits.rows;
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(rows.x, rows.y)].symbol(), "›");
+        assert_eq!(buffer[(rows.x, rows.y)].bg, Color::Reset);
+
+        click_area(&mut app, rows);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(rows.x, rows.y)].symbol(), "▸");
+        assert!((rows.x..rows.right()).all(|x| buffer[(x, rows.y)].bg == SELECTED_BG));
+        assert!((rows.x..rows.right()).any(|x| buffer[(x, rows.y)].fg == Color::Red));
+        assert_eq!(buffer[(rows.x, rows.y + 1)].bg, Color::Reset);
+
+        app.mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: rows.x,
+            row: rows.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(rows.x, rows.y)].bg, Color::Reset);
+        assert_eq!(buffer[(rows.x, rows.y + 1)].symbol(), "›");
+        assert_eq!(buffer[(rows.x, rows.y + 1)].bg, Color::Reset);
+    }
+
     #[test]
     fn selected_combination_and_its_detail_keep_the_base_type_palette() {
         let catalog = crate::catalog::tests::fixture();
@@ -811,7 +1300,7 @@ mod tests {
             .iter()
             .position(|group| group.iter().map(|entry| entry.word()).eq(["tint", "net"]))
             .expect("fixture should allow TINT + NET");
-        app.table.select(Some(selected));
+        app.select_result(selected);
 
         let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
@@ -822,7 +1311,11 @@ mod tests {
         for y in 6..buffer.area.height {
             for x in 0..buffer.area.width {
                 let cell = &buffer[(x, y)];
-                selected_marker |= cell.symbol() == "▸";
+                if cell.symbol() == "▸" {
+                    assert_eq!(cell.bg, SELECTED_BG);
+                    assert_eq!(cell.fg, SELECTED_FG);
+                    selected_marker = true;
+                }
                 if cell.symbol() == "◆" {
                     assert_eq!(cell.fg, Color::Green);
                     assert!(!cell.modifier.contains(Modifier::BOLD));

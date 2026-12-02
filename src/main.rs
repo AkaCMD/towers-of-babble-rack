@@ -1,5 +1,6 @@
 mod catalog;
 mod effects;
+mod level_mods;
 mod split;
 mod ui;
 
