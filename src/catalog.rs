@@ -347,7 +347,7 @@ pub(crate) mod tests {
         .unwrap()
     }
 
-    fn fixture() -> Catalog {
+    pub(crate) fn fixture() -> Catalog {
         let units = [
             ("it", "TOWER"),
             ("tint", "TOWER"),

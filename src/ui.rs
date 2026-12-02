@@ -10,7 +10,7 @@ use ratatui::{
         },
         execute,
     },
-    layout::{Constraint, Direction, Layout},
+    layout::{Constraint, Layout},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Cell, HighlightSpacing, Paragraph, Row, Table, TableState, Wrap},
@@ -208,23 +208,66 @@ fn run(terminal: &mut DefaultTerminal, mut app: App<'_>) -> Result<()> {
     Ok(())
 }
 
+// Two borders, a two-cell selection marker, and two two-cell column gaps.
+const TABLE_CHROME: u16 = 8;
+const DETAIL_MIN: u16 = 36;
+const DETAIL_MAX: u16 = 86;
+const EFFECT_WIDTH: u16 = 33;
+const KIND_WIDTH: u16 = 8;
+const WORD_COUNT_WIDTH: u16 = 4;
+const KIND_COUNT_WIDTH: u16 = 16;
+
 fn draw(frame: &mut Frame, app: &mut App<'_>) {
+    let (primary_width, table_width) = match app.view {
+        View::Words => {
+            let width = app
+                .visible_words()
+                .map(|entry| entry.word().len())
+                .max()
+                .unwrap_or(0)
+                .clamp(6, 18) as u16;
+            (width, width + EFFECT_WIDTH + KIND_WIDTH + TABLE_CHROME)
+        }
+        View::Splits => {
+            let separators = app
+                .splits
+                .groups
+                .iter()
+                .map(Vec::len)
+                .max()
+                .unwrap_or(0)
+                .saturating_sub(1);
+            let width = (app.rack.letters().len() + separators * 3).clamp(28, 44) as u16;
+            (
+                width,
+                width + WORD_COUNT_WIDTH + KIND_COUNT_WIDTH + TABLE_CHROME,
+            )
+        }
+    };
+    let mut area = frame.area();
+    area.width = area.width.min(table_width + 1 + DETAIL_MAX);
     let [input, controls, content, footer] = Layout::vertical([
         Constraint::Length(3),
         Constraint::Length(3),
         Constraint::Min(0),
         Constraint::Length(3),
     ])
-    .areas(frame.area());
-    let [left, right] = Layout::new(
-        if content.width >= 88 {
-            Direction::Horizontal
-        } else {
-            Direction::Vertical
-        },
-        [Constraint::Percentage(56), Constraint::Percentage(44)],
-    )
-    .areas(content);
+    .areas(area);
+    let (mut left, right) = if content.width >= table_width + 1 + DETAIL_MIN {
+        let [left, _, right] = Layout::horizontal([
+            Constraint::Length(table_width),
+            Constraint::Length(1),
+            Constraint::Min(0),
+        ])
+        .areas(content);
+        (left, right)
+    } else {
+        let [left, right] =
+            Layout::vertical([Constraint::Percentage(52), Constraint::Percentage(48)])
+                .areas(content);
+        (left, right)
+    };
+    left.width = left.width.min(table_width);
 
     let rack = app.rack.letters();
     let visible_rack = &rack[rack
@@ -236,8 +279,7 @@ fn draw(frame: &mut Frame, app: &mut App<'_>) {
         Span::styled(visible_rack, Style::new().add_modifier(Modifier::BOLD))
     };
     frame.render_widget(
-        Paragraph::new(Line::from(input_text))
-            .block(Block::bordered().title(" Towers of Babble · 字母速查 ")),
+        Paragraph::new(Line::from(input_text)).block(section(" Towers of Babble · 牌面 ")),
         input,
     );
 
@@ -271,7 +313,7 @@ fn draw(frame: &mut Frame, app: &mut App<'_>) {
                                 (
                                     line.to_owned(),
                                     if i == 0 {
-                                        kind_style(entry.kind()).add_modifier(Modifier::BOLD)
+                                        kind_style(entry.kind())
                                     } else {
                                         Style::default()
                                     },
@@ -280,15 +322,19 @@ fn draw(frame: &mut Frame, app: &mut App<'_>) {
                             .collect()
                     },
                 );
-            (word_table(app), " 游戏数据 · 基础值 ", detail)
+            (
+                word_table(app, primary_width),
+                " 游戏数据 · 基础值 ",
+                detail,
+            )
         }
         View::Splits => (split_table(app), " 拆分详情 ", split_details(app)),
     };
+    let mut lines = split_overview(app);
     app.page_size = usize::from(left.height.saturating_sub(3)).max(1);
     frame.render_stateful_widget(table, left, &mut app.table);
 
     let width = usize::from(right.width.saturating_sub(2)).max(1);
-    let mut lines = Vec::new();
     for (text, style) in details {
         lines.extend(
             textwrap::wrap(&text, width)
@@ -307,7 +353,7 @@ fn draw(frame: &mut Frame, app: &mut App<'_>) {
                 .skip(app.detail_scroll)
                 .collect::<Vec<_>>(),
         )
-        .block(Block::bordered().title(detail_title)),
+        .block(section(detail_title)),
         right,
     );
 
@@ -366,7 +412,7 @@ fn categories(app: &App<'_>) -> Line<'static> {
         spans.push(Span::styled(
             label,
             if selected {
-                kind_style(kind).add_modifier(Modifier::REVERSED | Modifier::BOLD)
+                kind_style(kind).add_modifier(Modifier::REVERSED)
             } else {
                 kind_style(kind)
             },
@@ -375,13 +421,7 @@ fn categories(app: &App<'_>) -> Line<'static> {
     Line::from(spans)
 }
 
-fn word_table(app: &App<'_>) -> Table<'static> {
-    let width = app
-        .visible_words()
-        .map(|entry| entry.word().len() as u16)
-        .max()
-        .unwrap_or(0)
-        .max(6);
+fn word_table(app: &App<'_>, width: u16) -> Table<'static> {
     let mut rows: Vec<_> = app
         .visible_words()
         .map(|entry| {
@@ -401,7 +441,7 @@ fn word_table(app: &App<'_>) -> Table<'static> {
         [
             Constraint::Length(width),
             Constraint::Min(0),
-            Constraint::Length(8),
+            Constraint::Length(KIND_WIDTH),
         ],
         ["单词", "效果", "类型"],
         " 候选词 ",
@@ -424,16 +464,11 @@ fn split_table(app: &App<'_>) -> Table<'static> {
                     kind_style(entry.kind()),
                 ));
             }
-            let counts = kind_counts(group);
-            let tags = Kind::ALL
-                .into_iter()
-                .zip(counts)
-                .filter(|(_, count)| *count != 0)
-                .map(|(kind, count)| {
-                    Span::styled(format!("{}{count} ", short_kind(kind)), kind_style(kind))
-                })
-                .collect::<Vec<_>>();
-            Row::new([Cell::from(Line::from(words)), Cell::from(Line::from(tags))])
+            Row::new([
+                Cell::from(Line::from(words)),
+                Cell::from(group.len().to_string()),
+                Cell::from(type_tags(group)),
+            ])
         })
         .collect();
     if rows.is_empty() && !app.rack.letters().is_empty() {
@@ -442,17 +477,41 @@ fn split_table(app: &App<'_>) -> Table<'static> {
         } else {
             "没有用完全部字母的多词拆分"
         };
-        rows.push(Row::new([message, ""]));
+        rows.push(Row::new([message, "", ""]));
     }
     table(
         rows,
-        [Constraint::Min(0), Constraint::Length(16)],
-        ["拆分组合", "类型数"],
+        [
+            Constraint::Min(0),
+            Constraint::Length(WORD_COUNT_WIDTH),
+            Constraint::Length(KIND_COUNT_WIDTH),
+        ],
+        ["拆分组合", "词数", "类型数"],
         match app.split_order {
             SplitOrder::FewestFirst => " 全牌组合 · 词数少优先 ",
             SplitOrder::MostFirst => " 全牌组合 · 词数多优先 ",
         },
     )
+}
+
+fn split_overview(app: &App<'_>) -> Vec<Line<'static>> {
+    let Some(group) = app.table.selected().and_then(|i| app.splits.groups.get(i)) else {
+        return Vec::new();
+    };
+    let mut composition = type_tags(group);
+    composition.spans.insert(0, Span::raw("类型  "));
+    vec![
+        Line::styled(
+            format!(
+                "{} 张牌 · {} 个词 · 剩余 0",
+                app.rack.letters().len(),
+                group.len()
+            ),
+            Style::new().add_modifier(Modifier::BOLD),
+        ),
+        composition,
+        Line::default(),
+    ]
 }
 
 fn split_details(app: &App<'_>) -> Vec<(String, Style)> {
@@ -462,23 +521,7 @@ fn split_details(app: &App<'_>) -> Vec<(String, Style)> {
             Style::default(),
         )];
     };
-    let counts = kind_counts(group);
-    let mut details = vec![(
-        format!(
-            "{} 张牌 · {} 个词 · 剩余 0",
-            app.rack.letters().len(),
-            group.len()
-        ),
-        Style::new().add_modifier(Modifier::BOLD),
-    )];
-    details.extend(
-        Kind::ALL
-            .into_iter()
-            .zip(counts)
-            .filter(|(_, count)| *count != 0)
-            .map(|(kind, count)| (format!("{} × {count}", kind.label()), kind_style(kind))),
-    );
-    details.push((String::new(), Style::default()));
+    let mut details = Vec::new();
     for entry in group {
         details.push((
             format!(
@@ -486,17 +529,28 @@ fn split_details(app: &App<'_>) -> Vec<(String, Style)> {
                 entry.word().to_ascii_uppercase(),
                 entry.kind().label()
             ),
-            kind_style(entry.kind()).add_modifier(Modifier::BOLD),
+            kind_style(entry.kind()),
         ));
-        details.push((entry.summary(), Style::default()));
+        details.push((format!("效果  {}", entry.summary()), Style::default()));
         details.push((entry.definition_line(), Style::default()));
         details.push((String::new(), Style::default()));
     }
     details
 }
 
-fn kind_counts(group: &[&Entry]) -> [usize; 4] {
-    Kind::ALL.map(|kind| group.iter().filter(|entry| entry.kind() == kind).count())
+fn type_tags(group: &[&Entry]) -> Line<'static> {
+    let tags = Kind::ALL.into_iter().filter_map(|kind| {
+        let count = group.iter().filter(|entry| entry.kind() == kind).count();
+        (count != 0)
+            .then(|| Span::styled(format!("{}{count} ", short_kind(kind)), kind_style(kind)))
+    });
+    Line::from(tags.collect::<Vec<_>>())
+}
+
+fn section(title: &'static str) -> Block<'static> {
+    Block::bordered()
+        .border_style(Style::new().fg(Color::DarkGray))
+        .title(title)
 }
 
 fn table<const N: usize>(
@@ -506,21 +560,18 @@ fn table<const N: usize>(
     title: &'static str,
 ) -> Table<'static> {
     Table::new(rows, widths)
-        .header(
-            Row::new(headings)
-                .style(Style::new().add_modifier(Modifier::BOLD | Modifier::UNDERLINED)),
-        )
-        .block(Block::bordered().title(title))
+        .header(Row::new(headings).style(Style::new().add_modifier(Modifier::BOLD)))
+        .block(section(title))
         .column_spacing(2)
         .highlight_spacing(HighlightSpacing::Always)
         .highlight_symbol(Span::styled(
             "▸ ",
             Style::new().add_modifier(Modifier::BOLD),
         ))
-        .row_highlight_style(Style::new().add_modifier(Modifier::BOLD | Modifier::UNDERLINED))
 }
 
 fn kind_style(kind: Kind) -> Style {
+    // Keep semantic colors at normal intensity: some themes map bold ANSI colors to different hues.
     Style::new().fg(match kind {
         Kind::Tower => Color::Red,
         Kind::Harvester => Color::Green,
@@ -547,4 +598,55 @@ fn active(label: impl Into<String>, active: bool) -> Span<'static> {
             Style::default()
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn selected_combination_and_its_detail_keep_the_base_type_palette() {
+        let catalog = crate::catalog::tests::fixture();
+        let mut app = App::new(&catalog);
+        app.set_rack(Rack::parse("TINTNET"));
+        app.toggle_view();
+        let selected = app
+            .splits
+            .groups
+            .iter()
+            .position(|group| group.iter().map(|entry| entry.word()).eq(["tint", "net"]))
+            .expect("fixture should allow TINT + NET");
+        app.table.select(Some(selected));
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let mut net_labels = 0;
+        let mut selected_marker = false;
+        for y in 6..buffer.area.height {
+            selected_marker |= (0..buffer.area.width).any(|x| buffer[(x, y)].symbol() == "▸");
+            for x in 0..buffer.area.width - 2 {
+                if [
+                    buffer[(x, y)].symbol(),
+                    buffer[(x + 1, y)].symbol(),
+                    buffer[(x + 2, y)].symbol(),
+                ] != ["N", "E", "T"]
+                {
+                    continue;
+                }
+                net_labels += 1;
+                for offset in 0..3 {
+                    let cell = &buffer[(x + offset, y)];
+                    assert_eq!(cell.fg, Color::Green);
+                    assert!(
+                        !cell.modifier.contains(Modifier::BOLD),
+                        "bold changes ANSI palette entries in some terminals"
+                    );
+                }
+            }
+        }
+        assert!(net_labels >= 2, "show NET in both the list and detail");
+        assert!(selected_marker);
+    }
 }
