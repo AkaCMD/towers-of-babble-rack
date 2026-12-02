@@ -6,7 +6,7 @@ mod ui;
 use std::{env, path::PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
-use catalog::{Catalog, Rack};
+use catalog::{Catalog, Initials, Rack};
 use split::{SplitOrder, Splits};
 
 const DATA_DIR: &str =
@@ -52,7 +52,12 @@ fn main() -> Result<()> {
     };
     let candidates = catalog.search(&rack);
     if split {
-        let result = Splits::search(&rack, &candidates, SplitOrder::FewestFirst);
+        let result = Splits::search(
+            &rack,
+            &candidates,
+            SplitOrder::FewestFirst,
+            &Initials::default(),
+        );
         for group in result.groups {
             let words: Vec<_> = group
                 .iter()

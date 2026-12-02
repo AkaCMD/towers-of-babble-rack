@@ -133,6 +133,39 @@ impl Rack {
     }
 }
 
+#[derive(Default)]
+pub struct Initials {
+    letters: String,
+    mask: u32,
+}
+
+impl Initials {
+    pub fn parse(text: &str) -> Result<Self> {
+        let rack = Rack::parse(text)?;
+        let mut initials = Self::default();
+        for byte in rack.letters().bytes() {
+            let bit = 1 << (byte - b'A');
+            if initials.mask & bit == 0 {
+                initials.letters.push(char::from(byte));
+                initials.mask |= bit;
+            }
+        }
+        Ok(initials)
+    }
+
+    pub fn letters(&self) -> &str {
+        &self.letters
+    }
+
+    pub fn mask(&self) -> u32 {
+        self.mask
+    }
+
+    pub fn matches(&self, entry: &Entry) -> bool {
+        self.mask == 0 || self.mask & entry.initial_bit() != 0
+    }
+}
+
 pub struct Entry {
     unit: Unit,
     definition: Option<Definition>,
@@ -142,6 +175,10 @@ pub struct Entry {
 impl Entry {
     pub fn word(&self) -> &str {
         &self.unit.word
+    }
+
+    pub fn initial_bit(&self) -> u32 {
+        1 << (self.unit.word.as_bytes()[0] - b'a')
     }
 
     pub fn kind(&self) -> Kind {
@@ -392,6 +429,30 @@ pub(crate) mod tests {
         );
         assert!(hits[2].definition_line().contains("A metal."));
         assert!(hits[0].definition_line().contains("未提供"));
+    }
+
+    #[test]
+    fn initial_filter_uses_first_letters_only_and_deduplicates() {
+        let catalog = fixture();
+        let words = catalog.search(&Rack::parse("TINTNET").unwrap());
+        let initials = Initials::parse("n T n").unwrap();
+        assert_eq!(initials.letters(), "NT");
+        assert!(
+            words
+                .iter()
+                .any(|entry| entry.word() == "it" && !initials.matches(entry))
+        );
+        assert!(
+            words
+                .iter()
+                .any(|entry| entry.word() == "net" && initials.matches(entry))
+        );
+        assert!(
+            words
+                .iter()
+                .any(|entry| entry.word() == "tint" && initials.matches(entry))
+        );
+        assert!(Initials::parse("T?").is_err());
     }
 
     #[test]

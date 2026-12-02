@@ -1,4 +1,4 @@
-use crate::catalog::{Entry, Rack};
+use crate::catalog::{Entry, Initials, Rack};
 
 const MAX_RESULTS: usize = 100;
 const MAX_STEPS: usize = 300_000;
@@ -35,14 +35,27 @@ pub struct Splits<'a> {
 }
 
 impl<'a> Splits<'a> {
-    pub fn search(rack: &Rack, candidates: &[&'a Entry], order: SplitOrder) -> Self {
-        Self::search_with_limits(rack, candidates, order, MAX_RESULTS, MAX_STEPS)
+    pub fn search(
+        rack: &Rack,
+        candidates: &[&'a Entry],
+        order: SplitOrder,
+        initials: &Initials,
+    ) -> Self {
+        Self::search_with_limits(
+            rack,
+            candidates,
+            order,
+            initials.mask(),
+            MAX_RESULTS,
+            MAX_STEPS,
+        )
     }
 
     fn search_with_limits(
         rack: &Rack,
         candidates: &[&'a Entry],
         order: SplitOrder,
+        required_initials: u32,
         limit: usize,
         mut steps: usize,
     ) -> Self {
@@ -61,14 +74,19 @@ impl<'a> Splits<'a> {
         });
         let max_len = words[0].word().len();
         let min_len = words[words.len() - 1].word().len();
-        let min_words = tiles.div_ceil(max_len).max(2);
+        let min_words = tiles
+            .div_ceil(max_len)
+            .max(2)
+            .max(required_initials.count_ones() as usize);
         let max_words = (tiles / min_len).min(words.len());
         if min_words > max_words {
             return result;
         }
 
         let mut buckets: [Vec<usize>; 26] = Default::default();
+        let mut available_initials = 0;
         for (index, word) in words.iter().enumerate() {
+            available_initials |= word.initial_bit();
             for (letter, &count) in word.counts().iter().enumerate() {
                 if count != 0 {
                     buckets[letter].push(index);
@@ -76,10 +94,11 @@ impl<'a> Splits<'a> {
             }
         }
         let rack_counts = rack.counts();
-        if rack_counts
-            .iter()
-            .enumerate()
-            .any(|(letter, &count)| count != 0 && buckets[letter].is_empty())
+        if required_initials & !available_initials != 0
+            || rack_counts
+                .iter()
+                .enumerate()
+                .any(|(letter, &count)| count != 0 && buckets[letter].is_empty())
         {
             return result;
         }
@@ -102,6 +121,7 @@ impl<'a> Splits<'a> {
             stack.push(Node {
                 counts: rack_counts,
                 tiles,
+                missing_initials: required_initials,
                 letter: first,
                 cursor: 0,
             });
@@ -122,7 +142,11 @@ impl<'a> Splits<'a> {
                     continue;
                 };
                 let slots = size - used.len() - 1;
-                if remaining < slots.saturating_mul(min_len)
+                let missing_initials = node.missing_initials & !word.initial_bit();
+                // A remaining word can satisfy only one initial. At a complete
+                // solution there are zero slots, so unmatched groups never use the result limit.
+                if missing_initials.count_ones() as usize > slots
+                    || remaining < slots.saturating_mul(min_len)
                     || remaining > slots.saturating_mul(max_len)
                 {
                     continue;
@@ -130,6 +154,14 @@ impl<'a> Splits<'a> {
                 let Some(counts) = subtract(node.counts, word.counts()) else {
                     continue;
                 };
+                if missing_initials != 0
+                    && counts
+                        .iter()
+                        .enumerate()
+                        .any(|(i, &count)| count == 0 && missing_initials & (1 << i) != 0)
+                {
+                    continue;
+                }
                 if let Some(letter) = anchor(&counts) {
                     // Within a single anchor, choose words in increasing index order.
                     // Across anchors, every earlier word contained a letter that is
@@ -144,6 +176,7 @@ impl<'a> Splits<'a> {
                     stack.push(Node {
                         counts,
                         tiles: remaining,
+                        missing_initials,
                         letter,
                         cursor,
                     });
@@ -168,6 +201,7 @@ impl<'a> Splits<'a> {
 struct Node {
     counts: [usize; 26],
     tiles: usize,
+    missing_initials: u32,
     letter: usize,
     cursor: usize,
 }
@@ -194,7 +228,12 @@ mod tests {
         for text in ["aabbcc", "aaaabb", "aaabbbbcc", "aazz", "aab", ""] {
             let rack = Rack::parse(text).unwrap();
             let candidates = catalog.search(&rack);
-            let result = Splits::search(&rack, &candidates, SplitOrder::FewestFirst);
+            let result = Splits::search(
+                &rack,
+                &candidates,
+                SplitOrder::FewestFirst,
+                &Initials::default(),
+            );
             assert_eq!(result.end, SearchEnd::Complete);
             let actual: BTreeSet<_> = result
                 .groups
@@ -240,7 +279,12 @@ mod tests {
             ("ab", 0),
         ] {
             let rack = Rack::parse(text).unwrap();
-            let result = Splits::search(&rack, &catalog.search(&rack), SplitOrder::FewestFirst);
+            let result = Splits::search(
+                &rack,
+                &catalog.search(&rack),
+                SplitOrder::FewestFirst,
+                &Initials::default(),
+            );
             assert_eq!(result.groups.len(), expected);
             if expected != 0 {
                 assert_eq!(result.groups[0].len(), 5);
@@ -257,12 +301,42 @@ mod tests {
             (SplitOrder::FewestFirst, [2, 3]),
             (SplitOrder::MostFirst, [3, 2]),
         ] {
-            let all = Splits::search(&rack, &candidates, order);
+            let all = Splits::search(&rack, &candidates, order, &Initials::default());
             assert_eq!(all.groups.iter().map(Vec::len).collect::<Vec<_>>(), sizes);
-            let capped = Splits::search_with_limits(&rack, &candidates, order, 1, MAX_STEPS);
+            let capped = Splits::search_with_limits(&rack, &candidates, order, 0, 1, MAX_STEPS);
             assert_eq!(capped.end, SearchEnd::ResultLimit);
             assert_eq!(capped.groups[0].len(), sizes[0]);
         }
+    }
+
+    #[test]
+    fn initial_filter_requires_all_initials_and_keeps_other_words() {
+        let catalog = words_fixture(&["abcd", "ef", "ab", "cd"]);
+        let rack = Rack::parse("abcdef").unwrap();
+        let candidates = catalog.search(&rack);
+        let initials = Initials::parse("a C a").unwrap();
+        let result = Splits::search_with_limits(
+            &rack,
+            &candidates,
+            SplitOrder::FewestFirst,
+            initials.mask(),
+            1,
+            MAX_STEPS,
+        );
+        assert_eq!(result.end, SearchEnd::Complete);
+        let [group] = result.groups.as_slice() else {
+            panic!("expected exactly one matching group")
+        };
+        assert!(
+            group
+                .iter()
+                .map(|entry| entry.word())
+                .eq(["ab", "cd", "ef"])
+        );
+        let impossible = Initials::parse("F").unwrap();
+        let result = Splits::search(&rack, &candidates, SplitOrder::MostFirst, &impossible);
+        assert!(result.groups.is_empty());
+        assert_eq!(result.end, SearchEnd::Complete);
     }
 
     #[test]
@@ -271,11 +345,11 @@ mod tests {
         let rack = Rack::parse("abcd").unwrap();
         let words = catalog.search(&rack);
         let capped =
-            Splits::search_with_limits(&rack, &words, SplitOrder::FewestFirst, 1, MAX_STEPS);
+            Splits::search_with_limits(&rack, &words, SplitOrder::FewestFirst, 0, 1, MAX_STEPS);
         assert_eq!(capped.groups.len(), 1);
         assert_eq!(capped.end, SearchEnd::ResultLimit);
         let cut =
-            Splits::search_with_limits(&rack, &words, SplitOrder::FewestFirst, MAX_RESULTS, 0);
+            Splits::search_with_limits(&rack, &words, SplitOrder::FewestFirst, 0, MAX_RESULTS, 0);
         assert!(cut.groups.is_empty());
         assert_eq!(cut.end, SearchEnd::WorkLimit);
     }

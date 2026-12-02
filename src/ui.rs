@@ -17,7 +17,7 @@ use ratatui::{
 };
 
 use crate::{
-    catalog::{Catalog, Entry, Kind, Rack},
+    catalog::{Catalog, Entry, Initials, Kind, Rack},
     split::{SplitOrder, Splits},
 };
 
@@ -41,9 +41,17 @@ enum View {
     Splits,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputFocus {
+    Rack,
+    Initials,
+}
+
 struct App<'a> {
     catalog: &'a Catalog,
     rack: Rack,
+    initials: Initials,
+    focus: InputFocus,
     view: View,
     matches: Vec<&'a Entry>,
     splits: Splits<'a>,
@@ -61,6 +69,8 @@ impl<'a> App<'a> {
         Self {
             catalog,
             rack: Rack::default(),
+            initials: Initials::default(),
+            focus: InputFocus::Rack,
             view: View::Words,
             matches: Vec::new(),
             splits: Splits::default(),
@@ -74,18 +84,46 @@ impl<'a> App<'a> {
         }
     }
 
-    fn set_rack(&mut self, parsed: Result<Rack>) {
-        match parsed {
-            Ok(rack) => {
-                self.message = None;
-                if self.rack.letters() != rack.letters() {
-                    self.matches = self.catalog.search(&rack);
-                    self.rack = rack;
+    fn input_text(&self) -> &str {
+        match self.focus {
+            InputFocus::Rack => self.rack.letters(),
+            InputFocus::Initials => self.initials.letters(),
+        }
+    }
+
+    fn toggle_focus(&mut self) {
+        self.focus = match self.focus {
+            InputFocus::Rack => InputFocus::Initials,
+            InputFocus::Initials => InputFocus::Rack,
+        };
+        self.message = None;
+    }
+
+    fn set_input(&mut self, text: &str) {
+        let changed = match self.focus {
+            InputFocus::Rack => Rack::parse(text).map(|rack| {
+                if self.rack.letters() == rack.letters() {
+                    return false;
+                }
+                self.matches = self.catalog.search(&rack);
+                self.rack = rack;
+                true
+            }),
+            InputFocus::Initials => Initials::parse(text).map(|initials| {
+                let changed = self.initials.mask() != initials.mask();
+                self.initials = initials;
+                changed
+            }),
+        };
+        self.message = match changed {
+            Ok(changed) => {
+                if changed {
                     self.refresh();
                 }
+                None
             }
-            Err(error) => self.message = Some(error.to_string()),
-        }
+            Err(error) => Some(error.to_string()),
+        };
     }
 
     fn toggle_view(&mut self) {
@@ -109,7 +147,7 @@ impl<'a> App<'a> {
 
     fn refresh(&mut self) {
         self.splits = if self.view == View::Splits {
-            Splits::search(&self.rack, &self.matches, self.split_order)
+            Splits::search(&self.rack, &self.matches, self.split_order, &self.initials)
         } else {
             Splits::default()
         };
@@ -130,11 +168,16 @@ impl<'a> App<'a> {
         self.group.checked_sub(1).map(|i| Kind::ALL[i])
     }
 
-    fn visible_words(&self) -> impl Iterator<Item = &'a Entry> + '_ {
-        let filter = self.group_kind();
+    fn initial_matches(&self) -> impl Iterator<Item = &'a Entry> + '_ {
         self.matches
             .iter()
             .copied()
+            .filter(|entry| self.initials.matches(entry))
+    }
+
+    fn visible_words(&self) -> impl Iterator<Item = &'a Entry> + '_ {
+        let filter = self.group_kind();
+        self.initial_matches()
             .filter(move |entry| filter.is_none_or(|kind| entry.kind() == kind))
     }
 
@@ -168,9 +211,7 @@ fn run(terminal: &mut DefaultTerminal, mut app: App<'_>) -> Result<()> {
     loop {
         terminal.draw(|frame| draw(frame, &mut app))?;
         match event::read()? {
-            Event::Paste(text) => {
-                app.set_rack(Rack::parse(&format!("{}{text}", app.rack.letters())))
-            }
+            Event::Paste(text) => app.set_input(&format!("{}{text}", app.input_text())),
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                 let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -179,14 +220,16 @@ fn run(terminal: &mut DefaultTerminal, mut app: App<'_>) -> Result<()> {
                     KeyCode::Esc => break,
                     KeyCode::F(2) => app.toggle_view(),
                     KeyCode::F(3) => app.toggle_split_order(),
+                    KeyCode::F(4) => app.toggle_focus(),
                     KeyCode::Char('c' | 'C') if ctrl => break,
-                    KeyCode::Char('u' | 'U') if ctrl => app.set_rack(Ok(Rack::default())),
+                    KeyCode::Char('u' | 'U') if ctrl => app.set_input(""),
                     KeyCode::Char(ch) if !ctrl && !alt => {
-                        app.set_rack(Rack::parse(&format!("{}{ch}", app.rack.letters())))
+                        app.set_input(&format!("{}{ch}", app.input_text()))
                     }
                     KeyCode::Backspace => {
-                        let letters = app.rack.letters();
-                        app.set_rack(Rack::parse(&letters[..letters.len().saturating_sub(1)]));
+                        let mut letters = app.input_text().to_owned();
+                        letters.pop();
+                        app.set_input(&letters);
                     }
                     KeyCode::Tab | KeyCode::BackTab => {
                         app.cycle_group(shift || key.code == KeyCode::BackTab)
@@ -270,18 +313,45 @@ fn draw(frame: &mut Frame, app: &mut App<'_>) {
     left.width = left.width.min(table_width);
 
     let rack = app.rack.letters();
-    let visible_rack = &rack[rack
-        .len()
-        .saturating_sub(input.width.saturating_sub(4) as usize)..];
-    let input_text = if rack.is_empty() {
-        Span::raw("输入 A–Z 或粘贴字母串")
-    } else {
-        Span::styled(visible_rack, Style::new().add_modifier(Modifier::BOLD))
-    };
-    frame.render_widget(
-        Paragraph::new(Line::from(input_text)).block(section(" Towers of Babble · 牌面 ")),
-        input,
-    );
+    let initials_width = (input.width / 3).clamp(18, 32).min(input.width / 2);
+    let [rack_area, _, initials_area] = Layout::horizontal([
+        Constraint::Min(0),
+        Constraint::Length(1),
+        Constraint::Length(initials_width),
+    ])
+    .areas(input);
+    for (area, field, title, text, hint) in [
+        (
+            rack_area,
+            InputFocus::Rack,
+            " Towers of Babble · 牌面 ",
+            rack,
+            "输入或粘贴字母",
+        ),
+        (
+            initials_area,
+            InputFocus::Initials,
+            " 首字母 · F4 ",
+            app.initials.letters(),
+            "不限（例如 TH）",
+        ),
+    ] {
+        let text = if text.is_empty() {
+            Span::raw(hint)
+        } else {
+            let end = usize::from(area.width.saturating_sub(2));
+            Span::styled(
+                &text[text.len().saturating_sub(end)..],
+                Style::new().add_modifier(Modifier::BOLD),
+            )
+        };
+        let outline = section(title).title_style(if app.focus == field {
+            Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        } else {
+            Style::default()
+        });
+        frame.render_widget(Paragraph::new(Line::from(text)).block(outline), area);
+    }
 
     frame.render_widget(
         Paragraph::new(vec![
@@ -349,7 +419,7 @@ fn draw(frame: &mut Frame, app: &mut App<'_>) {
         Paragraph::new(vec![
             status,
             Line::raw(guide),
-            Line::raw("Shift+↑↓ 滚详情 · Ctrl+U 清空 · Esc 退出"),
+            Line::raw("Shift+↑↓ 滚详情 · F4 切换输入 · Ctrl+U 清空当前框 · Esc 退出"),
         ]),
         footer,
     );
@@ -357,7 +427,10 @@ fn draw(frame: &mut Frame, app: &mut App<'_>) {
 
 fn categories(app: &App<'_>) -> Line<'static> {
     let mut spans = vec![match app.view {
-        View::Words => active(format!(" 全部 {} ", app.matches.len()), app.group == 0),
+        View::Words => active(
+            format!(" 全部 {} ", app.initial_matches().count()),
+            app.group == 0,
+        ),
         View::Splits => Span::styled(
             format!(" {} 组 · 用完全部字母 ", app.splits.groups.len()),
             Style::new().add_modifier(Modifier::BOLD),
@@ -369,7 +442,7 @@ fn categories(app: &App<'_>) -> Line<'static> {
                 format!(
                     " {} {} ",
                     kind.label(),
-                    app.matches.iter().filter(|e| e.kind() == kind).count()
+                    app.initial_matches().filter(|e| e.kind() == kind).count()
                 ),
                 app.group == i + 1,
             ),
@@ -400,7 +473,7 @@ fn word_table(app: &App<'_>, width: u16) -> Table<'static> {
         })
         .collect();
     if rows.is_empty() && !app.rack.letters().is_empty() {
-        rows.push(Row::new(["", "此分类无匹配词", ""]));
+        rows.push(Row::new(["", "当前筛选无匹配词", ""]));
     }
     table(
         rows,
@@ -440,6 +513,8 @@ fn split_table(app: &App<'_>) -> Table<'static> {
     if rows.is_empty() && !app.rack.letters().is_empty() {
         let message = if app.splits.end.notice().is_some() {
             "暂未找到，搜索未完成"
+        } else if !app.initials.letters().is_empty() {
+            "没有符合筛选的全牌拆分"
         } else {
             "没有用完全部字母的多词拆分"
         };
@@ -633,7 +708,7 @@ mod tests {
     fn selected_combination_and_its_detail_keep_the_base_type_palette() {
         let catalog = crate::catalog::tests::fixture();
         let mut app = App::new(&catalog);
-        app.set_rack(Rack::parse("TINTNET"));
+        app.set_input("TINTNET");
         app.toggle_view();
         let selected = app
             .splits
