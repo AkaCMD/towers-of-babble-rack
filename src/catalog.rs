@@ -231,12 +231,20 @@ impl Entry {
             .unwrap_or_default()
     }
 
+    pub fn definition(&self) -> Option<(&str, &str)> {
+        self.definition
+            .as_ref()
+            .map(|def| (def.p.as_str(), def.d.as_str()))
+    }
+
     pub fn definition_line(&self) -> String {
-        match &self.definition {
-            Some(def) => format!("Definition [{}]: {}", def.p, def.d),
-            None => "The game provides no definition for this word.".into(),
+        match self.definition() {
+            Some((part_of_speech, text)) => format!("Definition [{part_of_speech}]: {text}"),
+            None => Self::NO_DEFINITION.into(),
         }
     }
+
+    pub const NO_DEFINITION: &'static str = "The game provides no definition for this word.";
 
     pub fn effect_lines(&self) -> Vec<String> {
         let u = &self.unit;
@@ -266,37 +274,38 @@ impl Entry {
         lines
     }
 
-    pub fn base_lines(&self) -> Vec<String> {
-        let u = &self.unit;
-        let mut lines = vec![format!(
-            "Base letter score {} · Budget {}",
-            u.scrabble, u.budget
-        )];
-        let stats: Vec<_> = [
-            ("Damage", u.damage),
-            ("Range", u.range),
-            ("Attack Interval", u.attack_interval),
-            ("Health", u.health),
-            ("Armor", u.armor),
-            ("Harvest Amount", u.harvest_amount),
-            ("Harvest Interval", u.harvest_interval),
-            ("Harvest Range", u.harvest_range),
+    pub fn letter_stats(&self) -> [(&'static str, String); 2] {
+        [
+            ("Letter score", self.unit.scrabble.to_string()),
+            ("Budget", self.unit.budget.to_string()),
         ]
-        .into_iter()
-        .filter_map(|(name, value)| value.map(|value| format!("{name} {value}")))
-        .collect();
-        if !stats.is_empty() {
-            lines.push(stats.join(" · "));
-        }
-        if let Some(target) = &u.targeting {
-            let target = if target == "nearest" {
+    }
+
+    pub fn unit_stats(&self) -> Vec<(&'static str, String)> {
+        let u = &self.unit;
+        let number = |value: Option<f64>| value.map(|n| n.to_string());
+        let targeting = u.targeting.as_deref().map(|target| {
+            if target == "nearest" {
                 "Nearest"
             } else {
                 target
-            };
-            lines.push(format!("Targeting: {target}"));
-        }
-        lines
+            }
+            .to_owned()
+        });
+        [
+            ("Damage", number(u.damage)),
+            ("Range", number(u.range)),
+            ("Attack interval", number(u.attack_interval)),
+            ("Targeting", targeting),
+            ("Health", number(u.health)),
+            ("Armor", number(u.armor)),
+            ("Harvest amount", number(u.harvest_amount)),
+            ("Harvest interval", number(u.harvest_interval)),
+            ("Harvest range", number(u.harvest_range)),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| value.map(|value| (name, value)))
+        .collect()
     }
 }
 
@@ -432,6 +441,23 @@ pub(crate) mod tests {
             from_value(json!({"units": units})).unwrap(),
             from_value(json!({"defs": [{"w": "tin", "p": "noun", "d": "A metal."}]})).unwrap(),
             &HashSet::from(["tit".into()]),
+        )
+        .unwrap()
+    }
+
+    pub(crate) fn detailed_word_fixture() -> Catalog {
+        Catalog::from_data(
+            from_value(json!({"units": [{
+                "word": "kali", "kind": "TOWER", "scrabble": 8, "budget": 33.6,
+                "damage": 18.6, "range": 4, "attackInterval": 1, "targeting": "nearest",
+                "health": 100, "armor": 1, "specials": [{"name": "crit", "value": 53.76}]
+            }]}))
+            .unwrap(),
+            from_value(
+                json!({"defs": [{"w": "kali", "p": "noun", "d": "The prickly glasswort."}]}),
+            )
+            .unwrap(),
+            &HashSet::new(),
         )
         .unwrap()
     }

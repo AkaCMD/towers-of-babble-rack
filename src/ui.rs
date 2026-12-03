@@ -14,7 +14,7 @@ use ratatui::{
     layout::{Constraint, Layout, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Cell, HighlightSpacing, Paragraph, Row, Table, TableState, Wrap},
+    widgets::{Block, Borders, Cell, HighlightSpacing, Paragraph, Row, Table, TableState, Wrap},
 };
 
 use crate::{
@@ -62,6 +62,7 @@ enum Click {
     View(View),
     Group(usize),
     Sort,
+    TogglePane,
     OpenMods,
     CloseMods,
     ClearMods,
@@ -97,7 +98,9 @@ struct App<'a> {
     rack: Rack,
     initials: Initials,
     focus: InputFocus,
+    input_back: usize,
     view: View,
+    compact_details: bool,
     matches: Vec<&'a Entry>,
     level_mods: LevelMods,
     mods_panel: Option<ModsPanel>,
@@ -121,7 +124,9 @@ impl<'a> App<'a> {
             rack: Rack::default(),
             initials: Initials::default(),
             focus: InputFocus::Rack,
+            input_back: 0,
             view: View::Words,
+            compact_details: false,
             matches: Vec::new(),
             level_mods: LevelMods::default(),
             mods_panel: None,
@@ -156,7 +161,28 @@ impl<'a> App<'a> {
     fn focus_input(&mut self, focus: InputFocus) {
         if self.focus != focus {
             self.focus = focus;
+            self.input_back = 0;
             self.message = None;
+        }
+    }
+
+    fn pan_input(&mut self, backwards: bool) {
+        if !backwards {
+            self.input_back = self.input_back.saturating_sub(1);
+            return;
+        }
+        if let Some((area, _)) = self
+            .hits
+            .buttons
+            .iter()
+            .find(|(_, click)| matches!(click, Click::Focus(field) if *field == self.focus))
+        {
+            let width = usize::from(area.width.saturating_sub(2));
+            let len = self.input_text().len();
+            if len > width {
+                self.input_back =
+                    (self.input_back + 1).min(len.saturating_sub(width.saturating_sub(2)));
+            }
         }
     }
 
@@ -171,6 +197,7 @@ impl<'a> App<'a> {
         };
         self.message = match changed {
             Ok(changed) => {
+                self.input_back = 0;
                 if changed {
                     self.refresh();
                 }
@@ -237,6 +264,7 @@ impl<'a> App<'a> {
             return;
         };
         self.replace_rack(remaining);
+        self.input_back = 0;
         self.refresh();
         self.message = Some(Notice::Info(format!(
             "Consumed {} · Tiles left: {}",
@@ -360,6 +388,29 @@ impl<'a> App<'a> {
         );
     }
 
+    fn scroll_results(&mut self, step: isize) {
+        let before = self.table.selected();
+        let confirmed = self.selection_confirmed;
+        self.move_selection(step);
+        self.selection_confirmed = confirmed && self.table.selected() == before;
+        let Some(selected) = self.table.selected() else {
+            return;
+        };
+        if Some(selected) == before || self.page_size < 3 {
+            return;
+        }
+        // Reveal the next row before the selection reaches the viewport edge.
+        let offset = self.table.offset();
+        let next = if step > 0 && selected >= offset + self.page_size - 1 {
+            offset + 1
+        } else if step < 0 && selected <= offset {
+            offset.saturating_sub(1)
+        } else {
+            offset
+        };
+        *self.table.offset_mut() = next.min(self.result_count().saturating_sub(self.page_size));
+    }
+
     fn select_result(&mut self, index: usize) {
         if index < self.result_count() {
             self.selection_confirmed = true;
@@ -383,6 +434,7 @@ impl<'a> App<'a> {
             Click::View(view) => self.set_view(view),
             Click::Group(group) => self.set_group(group),
             Click::Sort => self.toggle_sort(),
+            Click::TogglePane => self.compact_details = !self.compact_details,
             Click::OpenMods => self.open_mods(),
             Click::CloseMods => self.apply_mods(),
             Click::ClearMods => {
@@ -430,10 +482,7 @@ impl<'a> App<'a> {
                 } else if self.hits.details.contains(pos) {
                     self.scroll_details(3 * step);
                 } else if self.hits.rows.contains(pos) {
-                    let selected = self.table.selected();
-                    let confirmed = self.selection_confirmed;
-                    self.move_selection(step);
-                    self.selection_confirmed = confirmed && self.table.selected() == selected;
+                    self.scroll_results(step);
                 }
             }
             _ => {}
@@ -492,6 +541,17 @@ fn run(terminal: &mut DefaultTerminal, mut app: App<'_>) -> Result<()> {
                     KeyCode::F(3) => app.toggle_sort(),
                     KeyCode::F(4) => app.toggle_focus(),
                     KeyCode::F(5) => app.open_mods(),
+                    KeyCode::F(6)
+                        if app
+                            .hits
+                            .buttons
+                            .iter()
+                            .any(|(_, action)| matches!(action, Click::TogglePane)) =>
+                    {
+                        app.click(Click::TogglePane)
+                    }
+                    KeyCode::Left => app.pan_input(true),
+                    KeyCode::Right => app.pan_input(false),
                     KeyCode::Char('u' | 'U') if ctrl => app.set_input(""),
                     KeyCode::Char(' ') if !ctrl && !alt => {
                         if key.kind == KeyEventKind::Press {
@@ -567,14 +627,29 @@ fn draw(frame: &mut Frame, app: &mut App<'_>) {
     };
     let mut area = frame.area();
     area.width = area.width.min(table_width + 1 + DETAIL_MAX);
-    let [controls, content, footer, input] = Layout::vertical([
-        Constraint::Length(3),
+    let narrow = area.width < 68;
+    let short = area.height < 16;
+    let compact = narrow || short;
+    let footer_height = if compact { 2 } else { 3 };
+    let input_height = if short { 2 } else { 3 };
+    let side_by_side = area.width >= table_width + 1 + DETAIL_MIN;
+    let types = categories(app, narrow);
+    let types_height = button_rows(area.width, types.spans.iter());
+    let single_pane = !side_by_side
+        && area
+            .height
+            .saturating_sub(1 + types_height + footer_height + input_height)
+            < 9;
+    let toolbar_height = if single_pane { 2 } else { 1 };
+    let [toolbar, type_area, content, footer, input] = Layout::vertical([
+        Constraint::Length(toolbar_height),
+        Constraint::Length(types_height),
         Constraint::Min(0),
-        Constraint::Length(3),
-        Constraint::Length(3),
+        Constraint::Length(footer_height),
+        Constraint::Length(input_height),
     ])
     .areas(area);
-    let (mut left, right) = if content.width >= table_width + 1 + DETAIL_MIN {
+    let (mut left, right) = if side_by_side {
         let [left, _, right] = Layout::horizontal([
             Constraint::Length(table_width),
             Constraint::Length(1),
@@ -582,6 +657,12 @@ fn draw(frame: &mut Frame, app: &mut App<'_>) {
         ])
         .areas(content);
         (left, right)
+    } else if single_pane {
+        if app.compact_details {
+            (Rect::default(), content)
+        } else {
+            (content, Rect::default())
+        }
     } else {
         let [left, right] =
             Layout::vertical([Constraint::Percentage(52), Constraint::Percentage(48)])
@@ -602,7 +683,11 @@ fn draw(frame: &mut Frame, app: &mut App<'_>) {
         (
             rack_area,
             InputFocus::Rack,
-            " Towers of Babble · Rack ",
+            if narrow {
+                " Rack "
+            } else {
+                " Towers of Babble · Rack "
+            },
             rack,
             "Type or paste letters",
         ),
@@ -617,9 +702,13 @@ fn draw(frame: &mut Frame, app: &mut App<'_>) {
         let text = if text.is_empty() {
             Span::raw(hint)
         } else {
-            let end = usize::from(area.width.saturating_sub(2));
+            let back = if app.focus == field {
+                app.input_back
+            } else {
+                0
+            };
             Span::styled(
-                &text[text.len().saturating_sub(end)..],
+                input_view(text, usize::from(area.width.saturating_sub(2)), back),
                 Style::new().add_modifier(Modifier::BOLD),
             )
         };
@@ -628,44 +717,82 @@ fn draw(frame: &mut Frame, app: &mut App<'_>) {
         } else {
             Style::default()
         });
+        let outline = if short {
+            outline.borders(Borders::TOP | Borders::LEFT | Borders::RIGHT)
+        } else {
+            outline
+        };
         frame.render_widget(Paragraph::new(Line::from(text)).block(outline), area);
         app.hits.button(area, Click::Focus(field));
     }
 
-    let [tabs, types] =
-        Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(controls);
+    let [tabs, pane_button] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(toolbar);
     let tab_items = [
         (
-            active(" Word search ", app.view == View::Words),
+            active(
+                marked(
+                    if narrow { "Words" } else { "Word search" },
+                    app.view == View::Words,
+                ),
+                app.view == View::Words,
+            ),
             Some(Click::View(View::Words)),
         ),
         (
-            active(" Full-rack splits ", app.view == View::Splits),
+            active(
+                marked(
+                    if narrow { "Splits" } else { "Full-rack splits" },
+                    app.view == View::Splits,
+                ),
+                app.view == View::Splits,
+            ),
             Some(Click::View(View::Splits)),
         ),
         (
             Span::styled(
-                format!(" [F3 {}] ", app.sort_label()),
+                if narrow {
+                    format!(" F3 {} ", app.sort_label())
+                } else {
+                    format!(" [F3 {}] ", app.sort_label())
+                },
                 Style::new().add_modifier(Modifier::BOLD),
             ),
             Some(Click::Sort),
         ),
         (
             active(
-                format!(" Level Mods ({}), F5 ", app.level_mods.count()),
+                if narrow {
+                    format!(" F5 Mods:{} ", app.level_mods.count())
+                } else {
+                    format!(" F5 Level Mods ({}) ", app.level_mods.count())
+                },
                 app.level_mods.count() != 0,
             ),
             Some(Click::OpenMods),
         ),
     ];
     draw_buttons(frame, &mut app.hits, tabs, tab_items);
+    if single_pane {
+        let label = if app.compact_details {
+            " F6 Show results "
+        } else {
+            " F6 Show details "
+        };
+        draw_buttons(
+            frame,
+            &mut app.hits,
+            pane_button,
+            [(Span::raw(label), Some(Click::TogglePane))],
+        );
+    }
     let view = app.view;
-    let type_items = categories(app)
+    let type_items = types
         .spans
         .into_iter()
         .enumerate()
         .map(|(i, span)| (span, (view == View::Words).then_some(Click::Group(i))));
-    draw_buttons(frame, &mut app.hits, types, type_items);
+    draw_buttons(frame, &mut app.hits, type_area, type_items);
 
     let width = usize::from(right.width.saturating_sub(2)).max(1);
     let (table, detail_title, lines) = match app.view {
@@ -687,22 +814,26 @@ fn draw(frame: &mut Frame, app: &mut App<'_>) {
         left.height.saturating_sub(3),
     );
     app.hits.details = right;
-    app.page_size = usize::from(app.hits.rows.height).max(1);
-    frame.render_stateful_widget(table, left, &mut app.table);
-    app.detail_max = lines
-        .len()
-        .saturating_sub(usize::from(right.height.saturating_sub(2)));
-    app.detail_scroll = app.detail_scroll.min(app.detail_max);
-    frame.render_widget(
-        Paragraph::new(
-            lines
-                .into_iter()
-                .skip(app.detail_scroll)
-                .collect::<Vec<_>>(),
-        )
-        .block(section(detail_title)),
-        right,
-    );
+    if !left.is_empty() {
+        app.page_size = usize::from(app.hits.rows.height).max(1);
+        frame.render_stateful_widget(table, left, &mut app.table);
+    }
+    if !right.is_empty() {
+        app.detail_max = lines
+            .len()
+            .saturating_sub(usize::from(right.height.saturating_sub(2)));
+        app.detail_scroll = app.detail_scroll.min(app.detail_max);
+        frame.render_widget(
+            Paragraph::new(
+                lines
+                    .into_iter()
+                    .skip(app.detail_scroll)
+                    .collect::<Vec<_>>(),
+            )
+            .block(section(detail_title)),
+            right,
+        );
+    }
 
     let status = if let Some(message) = &app.message {
         match message {
@@ -731,14 +862,64 @@ fn draw(frame: &mut Frame, app: &mut App<'_>) {
         View::Words => "↑/↓ Select, then Space to consume · Tab Types · PgUp/PgDn Page",
         View::Splits => "↑/↓ Select · PgUp/PgDn Page",
     };
-    frame.render_widget(
-        Paragraph::new(vec![
-            status,
-            Line::raw(guide),
-            Line::raw("Shift+↑/↓ Scroll details · F4 Input · Ctrl+U Clear · Esc Quit"),
-        ]),
-        footer,
-    );
+    let input_hint = if app.input_text().len()
+        > usize::from(
+            match app.focus {
+                InputFocus::Rack => rack_area,
+                InputFocus::Initials => initials_area,
+            }
+            .width
+            .saturating_sub(2),
+        ) {
+        "←/→ View letters · F4 Focus"
+    } else if compact && !right.is_empty() {
+        "Shift+↑/↓ Scroll · F4 Input · Esc Quit"
+    } else if compact && app.view == View::Words {
+        "↑/↓ Select · Space Spend · Tab Types"
+    } else if compact {
+        "↑/↓ Select · F4 Input · Esc Quit"
+    } else {
+        "Shift+↑/↓ Scroll details · F4 Input · Ctrl+U Clear · Esc Quit"
+    };
+    let mut footer_lines = vec![status];
+    if !compact {
+        footer_lines.push(Line::raw(guide));
+    }
+    footer_lines.push(Line::raw(input_hint));
+    frame.render_widget(Paragraph::new(footer_lines), footer);
+}
+
+// The rack and initials parsers only store ASCII letters, so byte offsets are cell offsets.
+fn input_view(text: &str, width: usize, back: usize) -> String {
+    if text.len() <= width {
+        return text.into();
+    }
+    if width < 2 {
+        return "…".into();
+    }
+    let count = width - 2;
+    let start = text.len().saturating_sub(count + back.min(text.len()));
+    let end = start + count;
+    format!(
+        "{}{}{}",
+        if start > 0 { "‹" } else { "" },
+        &text[start..end],
+        if end < text.len() { "›" } else { "" }
+    )
+}
+
+fn button_rows<'a>(width: u16, items: impl IntoIterator<Item = &'a Span<'static>>) -> u16 {
+    let mut rows = 1;
+    let mut used = 0;
+    for item in items {
+        let cells = item.width().min(usize::from(width));
+        if used != 0 && used + cells > usize::from(width) {
+            rows += 1;
+            used = 0;
+        }
+        used += cells;
+    }
+    rows
 }
 
 fn draw_buttons<'a>(
@@ -775,20 +956,20 @@ fn draw_mods(frame: &mut Frame, panel: &mut ModsPanel, hits: &mut HitAreas) {
     let block = section(" Level Mods · Match your current level ");
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    let compact = inner.width < 52 || inner.height < 12;
     let [intro, actions, list, footer] = Layout::vertical([
-        Constraint::Length(2),
+        Constraint::Length(if compact { 1 } else { 2 }),
         Constraint::Length(1),
         Constraint::Min(0),
         Constraint::Length(2),
     ])
     .areas(inner);
-    frame.render_widget(
-        Paragraph::new(
-            "Check the spelling rules shown in-game. Difficulty alone does not select the rules.",
-        )
-        .wrap(Wrap { trim: true }),
-        intro,
-    );
+    let intro_text = if compact {
+        "Match the rules shown in-game."
+    } else {
+        "Check the spelling rules shown in-game. Difficulty alone does not select the rules."
+    };
+    frame.render_widget(Paragraph::new(intro_text).wrap(Wrap { trim: true }), intro);
     draw_buttons(
         frame,
         hits,
@@ -798,27 +979,66 @@ fn draw_mods(frame: &mut Frame, panel: &mut ModsPanel, hits: &mut HitAreas) {
             (Span::raw(" Clear all "), Some(Click::ClearMods)),
         ],
     );
-    let visible = usize::from(list.height);
-    if visible != 0 {
-        panel.offset = panel
-            .offset
-            .min(panel.selected)
-            .max((panel.selected + 1).saturating_sub(visible));
-        for (line, (i, rule)) in Rule::ALL
-            .into_iter()
-            .enumerate()
-            .skip(panel.offset)
-            .take(visible)
-            .enumerate()
-        {
-            let row = Rect::new(list.x, list.y + line as u16, list.width, 1);
+    const CHECK_WIDTH: u16 = 5;
+    const ADJUST_WIDTH: u16 = 10;
+    let label_width = list.width.saturating_sub(CHECK_WIDTH).max(1);
+    let rules = Rule::ALL.map(|rule| rule.label());
+    let rows: Vec<_> = rules
+        .iter()
+        .enumerate()
+        .map(|(i, &rule)| {
             let value = panel.draft.value_label(i);
-            let [check, label, adjust] = Layout::horizontal([
-                Constraint::Length(5),
-                Constraint::Min(0),
-                Constraint::Length(if value.is_some() { 10 } else { 0 }),
-            ])
-            .areas(row);
+            let stacked = value.is_some()
+                && rule.len() + usize::from(ADJUST_WIDTH) > usize::from(label_width);
+            let width = if value.is_some() && !stacked {
+                label_width - ADJUST_WIDTH
+            } else {
+                label_width
+            };
+            let label = textwrap::wrap(rule, usize::from(width));
+            let height = label.len() as u16 + u16::from(stacked);
+            (label, value, stacked, height)
+        })
+        .collect();
+    if list.height != 0 {
+        panel.offset = panel.offset.min(panel.selected);
+        while panel.offset < panel.selected
+            && rows[panel.offset..=panel.selected]
+                .iter()
+                .map(|row| row.3)
+                .sum::<u16>()
+                > list.height
+        {
+            panel.offset += 1;
+        }
+        let mut y = list.y;
+        for (i, (lines, value, stacked, height)) in rows.into_iter().enumerate().skip(panel.offset)
+        {
+            if y + height > list.bottom() {
+                break;
+            }
+            let check = Rect::new(list.x, y, CHECK_WIDTH.min(list.width), 1);
+            let label = Rect::new(
+                check.right(),
+                y,
+                if value.is_some() && !stacked {
+                    label_width - ADJUST_WIDTH
+                } else {
+                    label_width
+                },
+                lines.len() as u16,
+            );
+            let adjust = if stacked {
+                Rect::new(
+                    check.right(),
+                    label.bottom(),
+                    ADJUST_WIDTH.min(label_width),
+                    1,
+                )
+            } else {
+                Rect::new(label.right(), y, ADJUST_WIDTH, 1)
+            };
+            y += height;
             let checked = if panel.draft.enabled(i) { "[x]" } else { "[ ]" };
             frame.render_widget(
                 Paragraph::new(Line::from(active(
@@ -829,7 +1049,12 @@ fn draw_mods(frame: &mut Frame, panel: &mut ModsPanel, hits: &mut HitAreas) {
             );
             hits.button(check, Click::ToggleRule(i));
             frame.render_widget(
-                Paragraph::new(Line::from(active(rule.label(), panel.selected == i))),
+                Paragraph::new(
+                    lines
+                        .into_iter()
+                        .map(|line| Line::from(active(line, panel.selected == i)))
+                        .collect::<Vec<_>>(),
+                ),
                 label,
             );
             hits.button(label, Click::ToggleRule(i));
@@ -853,20 +1078,30 @@ fn draw_mods(frame: &mut Frame, panel: &mut ModsPanel, hits: &mut HitAreas) {
     frame.render_widget(
         Paragraph::new(vec![
             Line::raw(format!(
-                "Rule {}/{} · ↑/↓ Move · Space Toggle · ←/→ Value",
+                "{} {}/{} · ↑/↓ {} · Space Toggle · ←/→{}",
+                if compact { "" } else { "Rule" },
                 panel.selected + 1,
-                Rule::ALL.len()
+                Rule::ALL.len(),
+                if compact { "" } else { "Move" },
+                if compact { "" } else { " Value" }
             )),
-            Line::raw("Enter/F5 Apply · Esc Cancel · Ctrl+U Clear all"),
+            Line::raw(if compact {
+                "Enter Apply · Esc Back · ^U Clear"
+            } else {
+                "Enter/F5 Apply · Esc Cancel · Ctrl+U Clear all"
+            }),
         ]),
         footer,
     );
 }
 
-fn categories(app: &App<'_>) -> Line<'static> {
+fn categories(app: &App<'_>, narrow: bool) -> Line<'static> {
     let mut spans = vec![match app.view {
         View::Words => active(
-            format!(" All {} ", app.initial_matches().count()),
+            marked(
+                &format!("All {}", app.initial_matches().count()),
+                app.group == 0,
+            ),
             app.group == 0,
         ),
         View::Splits => Span::styled(
@@ -875,16 +1110,30 @@ fn categories(app: &App<'_>) -> Line<'static> {
         ),
     }];
     for (i, kind) in Kind::ALL.into_iter().enumerate() {
+        let name = if narrow {
+            match kind {
+                Kind::Tower => "▲ Tower",
+                Kind::Harvester => "◆ Harvest",
+                Kind::ModifierAction => "▶ Action",
+                Kind::ModifierQuality => "✦ Quality",
+            }
+            .to_owned()
+        } else {
+            kind_label(kind)
+        };
         let (label, selected) = match app.view {
             View::Words => (
-                format!(
-                    " {} {} ",
-                    kind_label(kind),
-                    app.initial_matches().filter(|e| e.kind() == kind).count()
+                marked(
+                    &format!(
+                        "{} {}",
+                        name,
+                        app.initial_matches().filter(|e| e.kind() == kind).count()
+                    ),
+                    app.group == i + 1,
                 ),
                 app.group == i + 1,
             ),
-            View::Splits => (format!(" {} ", kind_label(kind)), false),
+            View::Splits => (format!(" {} ", name), false),
         };
         spans.push(Span::styled(
             label,
@@ -901,12 +1150,17 @@ fn categories(app: &App<'_>) -> Line<'static> {
 fn word_table(app: &App<'_>, width: u16) -> Table<'static> {
     let mut rows: Vec<_> = app
         .visible_words()
-        .map(|entry| {
+        .enumerate()
+        .map(|(index, entry)| {
             Row::new([
                 Cell::from(entry.word().to_ascii_uppercase())
                     .style(Style::new().add_modifier(Modifier::BOLD)),
                 Cell::from(entry.summary()),
-                Cell::from(kind_label(entry.kind())).style(kind_style(entry.kind())),
+                Cell::from(kind_label(entry.kind())).style(result_kind_style(
+                    app,
+                    index,
+                    entry.kind(),
+                )),
             ])
         })
         .collect();
@@ -931,7 +1185,8 @@ fn split_table(app: &App<'_>) -> Table<'static> {
         .splits
         .groups
         .iter()
-        .map(|group| {
+        .enumerate()
+        .map(|(index, group)| {
             let mut words = Vec::new();
             for entry in group {
                 if !words.is_empty() {
@@ -939,13 +1194,13 @@ fn split_table(app: &App<'_>) -> Table<'static> {
                 }
                 words.push(Span::styled(
                     entry.word().to_ascii_uppercase(),
-                    kind_style(entry.kind()),
+                    result_kind_style(app, index, entry.kind()),
                 ));
             }
             Row::new([
                 Cell::from(Line::from(words)),
                 Cell::from(group.len().to_string()),
-                Cell::from(type_tags(group)),
+                Cell::from(type_tags(group, |kind| result_kind_style(app, index, kind))),
             ])
         })
         .collect();
@@ -981,8 +1236,7 @@ fn word_details(app: &App<'_>, width: usize) -> Vec<Line<'static>> {
         append_wrapped(&mut lines, "Use ↑/↓ to select a word.", width);
         return lines;
     };
-    append_heading(&mut lines, word_heading(entry), width);
-    append_wrapped(&mut lines, &entry.definition_line(), width);
+    lines.push(Line::from(word_heading(entry)));
 
     let effects = entry.effect_lines();
     if !effects.is_empty() {
@@ -991,16 +1245,81 @@ fn word_details(app: &App<'_>, width: usize) -> Vec<Line<'static>> {
             Kind::Harvester => "Harvesting and effects",
             Kind::ModifierAction | Kind::ModifierQuality => "Mod effects",
         };
-        append_heading(&mut lines, Span::raw(title), width);
+        detail_section(&mut lines, title);
         for effect in effects {
-            append_wrapped(&mut lines, &effect, width);
+            if effect.is_empty() {
+                lines.push(Line::default());
+            } else {
+                for line in effect.lines() {
+                    append_wrapped(&mut lines, line, width);
+                }
+            }
         }
     }
-    append_heading(&mut lines, Span::raw("Base stats"), width);
-    for stat in entry.base_lines() {
-        append_wrapped(&mut lines, &stat, width);
+
+    let stats = entry.unit_stats();
+    if !stats.is_empty() {
+        let title = if entry.kind() == Kind::Tower {
+            "Combat stats"
+        } else {
+            "Base stats"
+        };
+        detail_section(&mut lines, title);
+        append_stat_rows(&mut lines, &stats, width);
     }
+    lines.push(Line::default());
+    append_stat_rows(&mut lines, &entry.letter_stats(), width);
+
+    let (title, definition) = match entry.definition() {
+        Some((part_of_speech, text)) => (format!("Definition · {part_of_speech}"), text),
+        None => ("Definition".into(), Entry::NO_DEFINITION),
+    };
+    detail_section(&mut lines, title);
+    append_wrapped(&mut lines, definition, width);
     lines
+}
+
+fn detail_section(lines: &mut Vec<Line<'static>>, title: impl Into<String>) {
+    lines.push(Line::default());
+    lines.push(Line::styled(
+        title.into(),
+        Style::new().add_modifier(Modifier::BOLD),
+    ));
+}
+
+fn append_stat_rows(lines: &mut Vec<Line<'static>>, stats: &[(&str, String)], width: usize) {
+    let fields: Vec<_> = stats
+        .iter()
+        .map(|(label, value)| format!("{label}: {value}"))
+        .collect();
+    let cell_width = |field: &String| Span::raw(field.as_str()).width();
+    let left = fields.iter().step_by(2).map(cell_width).max().unwrap_or(0);
+    let right = fields
+        .iter()
+        .skip(1)
+        .step_by(2)
+        .map(cell_width)
+        .max()
+        .unwrap_or(0);
+    const GAP: usize = 2;
+    if right != 0 && left + GAP + right <= width {
+        for pair in fields.chunks(2) {
+            let field = &pair[0];
+            let row = match pair.get(1) {
+                Some(next) => format!(
+                    "{field}{:gap$}{next}",
+                    "",
+                    gap = left + GAP - cell_width(field)
+                ),
+                None => field.clone(),
+            };
+            lines.push(Line::raw(row));
+        }
+    } else {
+        for field in fields {
+            append_wrapped(lines, &field, width);
+        }
+    }
 }
 
 fn split_details(app: &App<'_>, width: usize) -> Vec<Line<'static>> {
@@ -1023,7 +1342,7 @@ fn split_details(app: &App<'_>, width: usize) -> Vec<Line<'static>> {
         ),
         width,
     );
-    let mut composition = type_tags(group);
+    let mut composition = type_tags(group, kind_style);
     composition.spans.insert(0, Span::raw("Types  "));
     lines.push(composition);
 
@@ -1073,10 +1392,10 @@ fn append_wrapped(lines: &mut Vec<Line<'static>>, text: &str, width: usize) {
     );
 }
 
-fn type_tags(group: &[&Entry]) -> Line<'static> {
+fn type_tags(group: &[&Entry], style: impl Fn(Kind) -> Style) -> Line<'static> {
     let tags = Kind::ALL.into_iter().filter_map(|kind| {
         let count = group.iter().filter(|entry| entry.kind() == kind).count();
-        (count != 0).then(|| Span::styled(format!("{}{count} ", kind_icon(kind)), kind_style(kind)))
+        (count != 0).then(|| Span::styled(format!("{}{count} ", kind_icon(kind)), style(kind)))
     });
     Line::from(tags.collect::<Vec<_>>())
 }
@@ -1098,10 +1417,8 @@ fn table<const N: usize>(
     title: &'static str,
 ) -> Table<'static> {
     let confirmed = app.selection_confirmed;
-    let selected = app.table.selected();
-    // A row style supplies the default text color without overriding type-colored cells.
     let rows = rows.into_iter().enumerate().map(|(i, row)| {
-        if confirmed && selected == Some(i) {
+        if confirmed_row(app, i) {
             row.style(Style::new().bg(SELECTED_BG).fg(SELECTED_FG))
         } else {
             row
@@ -1113,6 +1430,18 @@ fn table<const N: usize>(
         .column_spacing(2)
         .highlight_spacing(HighlightSpacing::Always)
         .highlight_symbol(if confirmed { "▸ " } else { "› " })
+}
+
+fn result_kind_style(app: &App<'_>, index: usize, kind: Kind) -> Style {
+    if confirmed_row(app, index) {
+        Style::new().fg(SELECTED_FG)
+    } else {
+        kind_style(kind)
+    }
+}
+
+fn confirmed_row(app: &App<'_>, index: usize) -> bool {
+    app.selection_confirmed && app.table.selected() == Some(index)
 }
 
 fn kind_style(kind: Kind) -> Style {
@@ -1138,6 +1467,10 @@ fn kind_label(kind: Kind) -> String {
     format!("{} {}", kind_icon(kind), kind.label())
 }
 
+fn marked(label: &str, selected: bool) -> String {
+    format!("{}{label} ", if selected { "▸" } else { " " })
+}
+
 fn active(label: impl Into<String>, active: bool) -> Span<'static> {
     Span::styled(
         label.into(),
@@ -1153,6 +1486,176 @@ fn active(label: impl Into<String>, active: bool) -> Span<'static> {
 mod tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
+
+    fn screen(terminal: &Terminal<TestBackend>) -> String {
+        let buffer = terminal.backend().buffer();
+        buffer
+            .content()
+            .chunks(usize::from(buffer.area.width))
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn short_windows_can_show_results_and_switch_to_details_in_both_views() {
+        let catalog = crate::catalog::tests::fixture();
+        for width in [40, 60] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 12)).unwrap();
+            let mut app = App::new(&catalog);
+            app.set_input("TINTNET");
+            for view in [View::Words, View::Splits] {
+                app.set_view(view);
+                app.toggle_sort();
+                terminal.draw(|f| draw(f, &mut app)).unwrap();
+                let result_screen = screen(&terminal);
+                assert!(result_screen.contains("F5 Mods:0"), "{result_screen}");
+                assert!(result_screen.contains("F6 Show details"), "{result_screen}");
+                assert!(result_screen.contains(if view == View::Words {
+                    "▸Words"
+                } else {
+                    "▸Splits"
+                }));
+                assert!(!app.hits.rows.is_empty(), "{result_screen}");
+                let before = app.table.selected();
+                let details = button(&app, |c| matches!(c, Click::TogglePane));
+                click_area(&mut app, details);
+                terminal.draw(|f| draw(f, &mut app)).unwrap();
+                let detail_screen = screen(&terminal);
+                assert!(detail_screen.contains("F6 Show results"), "{detail_screen}");
+                assert!(
+                    detail_screen.contains(if view == View::Words {
+                        "IT ·"
+                    } else {
+                        "Overview"
+                    }),
+                    "{detail_screen}"
+                );
+                assert!(app.hits.rows.is_empty());
+                click_area(&mut app, details);
+                terminal.draw(|f| draw(f, &mut app)).unwrap();
+                assert_eq!(app.table.selected(), before);
+            }
+        }
+    }
+
+    #[test]
+    fn word_details_prioritize_effect_and_preserve_stats_at_both_widths() {
+        let catalog = crate::catalog::tests::detailed_word_fixture();
+        let mut app = App::new(&catalog);
+        app.set_input("KALI");
+        for width in [26, 50] {
+            let lines = word_details(&app, width);
+            assert!(lines.iter().all(|line| line.width() <= width));
+            let text: Vec<_> = lines.iter().map(ToString::to_string).collect();
+            let find = |s: &str| text.iter().position(|line| line.contains(s)).unwrap();
+            assert!(text[0].starts_with("KALI"));
+            assert!(find("Crit 53.76") < find("Crit chance caps at 50%."));
+            assert!(find("Crit chance caps at 50%.") < find("Combat stats"));
+            assert!(find("Armor: 1") < find("Letter score: 8"));
+            assert!(find("Budget: 33.6") < find("Definition · noun"));
+            assert!(find("Definition · noun") < find("The prickly glasswort."));
+            if width == 26 {
+                assert_eq!(text[find("Damage: 18.6")], "Damage: 18.6");
+                assert_eq!(text[find("Targeting: Nearest")], "Targeting: Nearest");
+            } else {
+                assert_eq!(find("Damage: 18.6"), find("Range: 4"));
+                assert_eq!(find("Attack interval: 1"), find("Targeting: Nearest"));
+            }
+        }
+    }
+
+    #[test]
+    fn input_panning_reveals_the_hidden_prefix_without_editing() {
+        let catalog = crate::catalog::tests::fixture();
+        let mut terminal = Terminal::new(TestBackend::new(40, 18)).unwrap();
+        let mut app = App::new(&catalog);
+        let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        app.set_input(letters);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("‹JKLMNOPQRSTUVWXYZ"));
+        for _ in 0..letters.len() {
+            app.pan_input(true);
+        }
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("ABCDEFGHIJKLMNOPQ›"));
+        assert_eq!(app.rack.letters(), letters);
+        app.pan_input(false);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("‹BCDEFGHIJKLMNOPQR›"));
+        app.toggle_focus();
+        app.set_input("ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        for _ in 0..26 {
+            app.pan_input(true);
+        }
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("ABCDEFGHIJKLMN›"));
+        assert_eq!(app.initials.letters(), "ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+    }
+
+    #[test]
+    fn narrow_mods_keep_the_selected_rule_and_its_adjustment_visible() {
+        let catalog = crate::catalog::tests::fixture();
+        let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+        let mut app = App::new(&catalog);
+        app.open_mods();
+        let panel = app.mods_panel.as_mut().unwrap();
+        panel.move_selection(2);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let rendered = screen(&terminal);
+        assert!(
+            rendered.contains("Need one letter worth this many"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("points"));
+        let plus = button(&app, |c| matches!(c, Click::AdjustRule(2, 1)));
+        click_area(&mut app, plus);
+        let panel = app.mods_panel.as_mut().unwrap();
+        assert_eq!(panel.draft.value_label(2).as_deref(), Some("3"));
+        panel.move_selection(8);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("Must end with a consonant"));
+    }
+
+    #[test]
+    fn result_wheel_keeps_selection_following_one_row_before_the_edge() {
+        let catalog = crate::catalog::tests::words_fixture(&[
+            "ab", "ac", "ad", "ae", "af", "bc", "bd", "be", "bf", "cd", "ce", "cf", "de", "df",
+            "ef",
+        ]);
+        let mut terminal = Terminal::new(TestBackend::new(120, 12)).unwrap();
+        let mut app = App::new(&catalog);
+        app.set_input("ABCDEF");
+        for view in [View::Words, View::Splits] {
+            app.set_view(view);
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            let rows = app.hits.rows;
+            assert_eq!(rows.height, 3);
+            assert!(app.result_count() > 3);
+            let wheel = |kind| MouseEvent {
+                kind,
+                column: rows.x,
+                row: rows.y,
+                modifiers: KeyModifiers::NONE,
+            };
+            app.select_result(0);
+            app.mouse(wheel(MouseEventKind::ScrollDown));
+            assert_eq!(app.table.offset(), 0);
+            app.mouse(wheel(MouseEventKind::ScrollDown));
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            assert_eq!(app.table.selected(), Some(2));
+            assert_eq!(app.table.offset(), 1);
+            assert!(
+                !app.selection_confirmed,
+                "wheel movement must not arm Space"
+            );
+            app.mouse(wheel(MouseEventKind::ScrollUp));
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            assert_eq!(app.table.selected(), Some(1));
+            assert_eq!(app.table.offset(), 0);
+        }
+    }
 
     #[test]
     fn consumption_works_with_initials_focused_but_not_in_split_view() {
@@ -1360,7 +1863,7 @@ mod tests {
         let buffer = terminal.backend().buffer();
         assert_eq!(buffer[(rows.x, rows.y)].symbol(), "▸");
         assert!((rows.x..rows.right()).all(|x| buffer[(x, rows.y)].bg == SELECTED_BG));
-        assert!((rows.x..rows.right()).any(|x| buffer[(x, rows.y)].fg == Color::Red));
+        assert!((rows.x..rows.right()).all(|x| buffer[(x, rows.y)].fg == SELECTED_FG));
         assert_eq!(buffer[(rows.x, rows.y + 1)].bg, Color::Reset);
 
         app.mouse(MouseEvent {
@@ -1377,7 +1880,7 @@ mod tests {
     }
 
     #[test]
-    fn selected_combination_and_its_detail_keep_the_base_type_palette() {
+    fn selected_combination_uses_contrast_pair_and_detail_keeps_type_palette() {
         let catalog = crate::catalog::tests::fixture();
         let mut app = App::new(&catalog);
         app.set_input("TINTNET");
@@ -1405,7 +1908,14 @@ mod tests {
                     selected_marker = true;
                 }
                 if cell.symbol() == "◆" {
-                    assert_eq!(cell.fg, Color::Green);
+                    assert_eq!(
+                        cell.fg,
+                        if cell.bg == SELECTED_BG {
+                            SELECTED_FG
+                        } else {
+                            Color::Green
+                        }
+                    );
                     assert!(!cell.modifier.contains(Modifier::BOLD));
                     harvester_icons += 1;
                 }
@@ -1422,7 +1932,14 @@ mod tests {
                 net_labels += 1;
                 for offset in 0..3 {
                     let cell = &buffer[(x + offset, y)];
-                    assert_eq!(cell.fg, Color::Green);
+                    assert_eq!(
+                        cell.fg,
+                        if cell.bg == SELECTED_BG {
+                            SELECTED_FG
+                        } else {
+                            Color::Green
+                        }
+                    );
                     assert!(
                         !cell.modifier.contains(Modifier::BOLD),
                         "bold changes ANSI palette entries in some terminals"

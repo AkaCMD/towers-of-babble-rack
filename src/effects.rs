@@ -34,7 +34,7 @@ fn lookup(key: &str) -> Option<(&'static str, &'static str)> {
         ),
         "crit" => (
             "Crit",
-            "Increases critical-hit chance and damage. Crit chance caps at 50%.",
+            "Increases critical-hit chance and damage.\nCrit chance caps at 50%.",
         ),
         "poison" => (
             "Poison",
